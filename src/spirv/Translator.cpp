@@ -26,6 +26,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -88,11 +89,16 @@ private:
   };
   struct SynthBlock {
     uint32_t label = 0;
-    uint32_t branchTo = 0; // real merge label
+    uint32_t branchTo = 0; // real merge label (or, for a loop header, the body)
     std::vector<SynthPhi> phis;
+    // Loop header: emit OpLoopMerge(loopMerge, loopContinue) before the branch.
+    bool isLoopHeader = false;
+    uint32_t loopMerge = 0;
+    uint32_t loopContinue = 0;
   };
 
   bool analyze(Function &fn);
+  void processLoops(Function &fn, const DominatorTree &dt);
   void resolveSharedMerge(BasicBlock &header, BasicBlock &merge,
                           const DominatorTree &dt);
   bool emitBlock(BasicBlock &bb, bool isEntry);
@@ -136,6 +142,17 @@ private:
   DenseMap<const BasicBlock *, std::vector<unsigned>> synthBefore_;
   // Merge blocks already claimed by a construct (first claimant = outermost).
   DenseMap<const BasicBlock *, const BasicBlock *> mergeOwner_;
+  // Loop latches (the back-edge block): their conditional branch is the loop
+  // exit test (OpBranchConditional governed by the header's OpLoopMerge), NOT a
+  // selection -> no OpSelectionMerge, and skipped in selection-merge claiming.
+  DenseSet<const BasicBlock *> loopLatch_;
+  // Loop headers whose OpPhis were relocated onto a synthetic loop-header block;
+  // skip emitting their phis at the real header.
+  DenseSet<const BasicBlock *> loopHeaderMoved_;
+  // Per (phiBlock, incomingBlock): remap the OpPhi's parent label (a loop's exit
+  // edge flows through a synthetic loop-merge block).
+  std::map<std::pair<const BasicBlock *, const BasicBlock *>, uint32_t>
+      phiPredRemap_;
   // Aggregate (struct return) field values, built up by insertvalue.
   DenseMap<const Value *, std::vector<uint32_t>> structFields_;
   bool blockKilled_ = false;
@@ -215,6 +232,12 @@ bool BodyWalker::analyze(Function &fn) {
   pdt.recalculate(fn);
   DominatorTree dt(fn);
 
+  // Loops first: they install synthetic header/merge blocks and mark latches,
+  // which the selection pass below must skip.
+  processLoops(fn, dt);
+  if (failed_)
+    return false;
+
   // Selection merges = the immediate post-dominator of each conditional branch.
   // Walk headers in reverse-post-order so the OUTERMOST claims a shared merge
   // first; any nested header that wants the same merge gets a synthetic one.
@@ -223,6 +246,8 @@ bool BodyWalker::analyze(Function &fn) {
     // A selection construct = a block with >1 successor (conditional branch or
     // switch). Its merge is its immediate post-dominator. (Loops, when added,
     // are claimed separately via OpLoopMerge.)
+    if (loopLatch_.count(bb)) // the loop exit test, not a selection
+      continue;
     Instruction *term = bb->getTerminator();
     bool isSelection =
         (isa<BranchInst>(term) && cast<BranchInst>(term)->isConditional()) ||
@@ -295,6 +320,84 @@ void BodyWalker::resolveSharedMerge(BasicBlock &header, BasicBlock &merge,
   synthBlocks_.push_back(std::move(s));
 }
 
+// SPIR-V loops need a header block carrying OpLoopMerge whose only terminator is
+// a branch into the body. Our corpus loop is a do-while whose LLVM header also
+// begins a selection (so it can't host OpLoopMerge), and whose single exit block
+// is shared with an enclosing selection's merge. We resolve both by splicing in
+// two synthetic blocks per loop:
+//   SH (synthetic header): the relocated loop OpPhis + OpLoopMerge SL, latch ->
+//                          OpBranch realHeader. Entry & back-edges retarget here.
+//   SL (synthetic merge):  OpBranch realExit. The latch's exit edge retargets
+//                          here, so the loop nests inside the enclosing selection
+//                          (whose merge stays the real exit block).
+void BodyWalker::processLoops(Function &fn, const DominatorTree &dt) {
+  LoopInfo loops(dt);
+  // RPO so a containing loop is processed before any nested one (none nest in
+  // the corpus, but keep the order well-defined).
+  for (Loop *L : loops) {
+    BasicBlock *header = L->getHeader();
+    BasicBlock *latch = L->getLoopLatch();
+    BasicBlock *preheader = L->getLoopPreheader();
+    SmallVector<BasicBlock *, 4> exits;
+    L->getExitBlocks(exits);
+    // Only the simple single-latch / single-exit / preheadered do-while shape is
+    // supported (the entire corpus). Anything else: stop with a diagnostic.
+    bool uniformExit = !exits.empty();
+    for (BasicBlock *e : exits)
+      if (e != exits[0])
+        uniformExit = false;
+    if (!latch || !preheader || !uniformExit) {
+      diag_.error("unsupported loop shape (need single latch/exit/preheader)");
+      failed_ = true;
+      return;
+    }
+    BasicBlock *exit = exits[0];
+
+    SynthBlock sh;
+    sh.label = b_.allocId();
+    SynthBlock sl;
+    sl.label = b_.allocId();
+
+    sh.isLoopHeader = true;
+    sh.loopMerge = sl.label;
+    sh.loopContinue = labelId_[latch];
+    sh.branchTo = labelId_[header];
+    // Relocate the header's OpPhis onto SH (same result ids; predecessors
+    // preheader/latch now branch to SH, so their labels are unchanged).
+    for (PHINode &phi : header->phis()) {
+      SynthPhi sp;
+      sp.type = tm_.mapValueType(phi.getType());
+      sp.resultId = valueMap_[&phi];
+      for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+        sp.incoming.push_back(
+            {phi.getIncomingValue(i), labelId_[phi.getIncomingBlock(i)]});
+      sh.phis.push_back(std::move(sp));
+    }
+    loopHeaderMoved_.insert(header);
+
+    sl.branchTo = labelId_[exit];
+
+    // Retarget edges: preheader/latch -> header become -> SH; latch -> exit
+    // becomes -> SL.
+    redirect_[{preheader, header}] = sh.label;
+    redirect_[{latch, header}] = sh.label;
+    redirect_[{latch, exit}] = sl.label;
+    loopLatch_.insert(latch);
+    // The continue target (latch) cannot also be a selection's merge block. Pre-
+    // claim it so any in-loop selection that post-dominates to the latch is
+    // routed through resolveSharedMerge -> a synthetic merge inside the loop body
+    // that branches to the latch. (sentinel owner = latch itself.)
+    mergeOwner_[latch] = latch;
+    // The exit's OpPhi sees the loop value arriving from SL, not the latch.
+    phiPredRemap_[{exit, latch}] = sl.label;
+
+    synthBefore_[header].push_back(synthBlocks_.size());
+    synthBlocks_.push_back(std::move(sh));
+    synthBefore_[exit].push_back(synthBlocks_.size());
+    synthBlocks_.push_back(std::move(sl));
+  }
+}
+
 bool BodyWalker::run(Function &fn) {
   if (!analyze(fn))
     return false;
@@ -325,6 +428,9 @@ void BodyWalker::emitSynth(const SynthBlock &s) {
     }
     b_.emitWithId(sp.resultId, spv::OpPhi, sp.type, pairs);
   }
+  if (s.isLoopHeader)
+    b_.bodyInstNoResult(spv::OpLoopMerge,
+                        {s.loopMerge, s.loopContinue, spv::LoopControlMaskNone});
   b_.bodyInstNoResult(spv::OpBranch, {s.branchTo});
 }
 
@@ -362,6 +468,8 @@ bool BodyWalker::emitBlock(BasicBlock &bb, bool isEntry) {
 }
 
 void BodyWalker::emitPhis(BasicBlock &bb) {
+  if (loopHeaderMoved_.count(&bb))
+    return; // phis relocated onto the synthetic loop header (SH)
   auto dropIt = phiDropPred_.find(&bb);
   const DenseSet<const BasicBlock *> *drop =
       dropIt != phiDropPred_.end() ? &dropIt->second : nullptr;
@@ -375,7 +483,8 @@ void BodyWalker::emitPhis(BasicBlock &bb) {
       if (drop && drop->count(ib))
         continue; // moved to a synthetic merge (shared-merge resolution)
       pairs.push_back(resolveValue(phi.getIncomingValue(i)));
-      pairs.push_back(labelId_[ib]);
+      auto rm = phiPredRemap_.find({&bb, ib});
+      pairs.push_back(rm != phiPredRemap_.end() ? rm->second : labelId_[ib]);
     }
     auto exIt = phiExtra_.find(&phi);
     if (exIt != phiExtra_.end())
@@ -426,6 +535,14 @@ bool BodyWalker::emitTerminator(BasicBlock &bb) {
   }
 
   uint32_t cond = resolveValue(br->getCondition());
+  if (loopLatch_.count(&bb)) {
+    // The loop exit test: governed by the header's OpLoopMerge, so no
+    // OpSelectionMerge. succLabel reroutes {exit -> SL, header -> SH}.
+    b_.bodyInstNoResult(spv::OpBranchConditional,
+                        {cond, succLabel(&bb, br->getSuccessor(0)),
+                         succLabel(&bb, br->getSuccessor(1))});
+    return !failed_;
+  }
   auto mit = mergeLabel_.find(&bb);
   if (mit == mergeLabel_.end()) {
     diag_.error("no merge label for conditional branch");

@@ -67,9 +67,12 @@ uint32_t TypeMapper::mapImageType(StringRef argTypeName) {
     diag_.error("unsupported texture type '" + argTypeName.str() + "'");
     return 0;
   }
+  // texture2d_ms<...> is a multisampled image (MS=1); read via OpImageFetch
+  // with a Sample operand. Still Sampled=1 (fetched, not storage-accessed).
+  uint32_t ms = argTypeName.starts_with("texture2d_ms") ? 1 : 0;
   uint32_t sampledType = b_.typeFloat(32);
-  return b_.typeImage(sampledType, dim, /*depth=*/0, /*arrayed=*/0,
-                      /*ms=*/0, /*sampled=*/1, spv::ImageFormatUnknown);
+  return b_.typeImage(sampledType, dim, /*depth=*/0, /*arrayed=*/0, ms,
+                      /*sampled=*/1, spv::ImageFormatUnknown);
 }
 
 uint32_t TypeMapper::mapUboStruct(const ArgInterface &arg) {
