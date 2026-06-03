@@ -39,6 +39,7 @@ struct LoweredInterface {
   std::vector<LoweredArg> args;
   std::vector<LoweredOutput> outputs;
   std::vector<uint32_t> interfaceIds; // Input/Output vars for OpEntryPoint (1.0)
+  bool depthReplacing = false;        // writes gl_FragDepth -> ExecutionMode
 
   const LoweredArg *find(const llvm::Argument *a) const {
     for (const LoweredArg &la : args)

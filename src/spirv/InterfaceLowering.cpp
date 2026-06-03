@@ -133,7 +133,7 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
   // --- outputs (render targets / vertex position + varyings) ----------------
   for (const ReturnField &rf : model.outputs) {
     if (rf.role != Role::Position && rf.role != Role::RenderTarget &&
-        rf.role != Role::VertexOutput) {
+        rf.role != Role::VertexOutput && rf.role != Role::Depth) {
       diag.warn("unhandled output role; skipped");
       continue;
     }
@@ -146,7 +146,12 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
       // Vertex clip-space position -> gl_Position (BuiltIn, no Location). No
       // Y-flip: gothic's runtime appends it at load.
       b.decorate(var, spv::DecorationBuiltIn, {spv::BuiltInPosition});
-    else
+    else if (rf.role == Role::Depth) {
+      // Fragment depth -> gl_FragDepth (BuiltIn, no Location). Requires the
+      // DepthReplacing execution mode (set on the entry point in lift()).
+      b.decorate(var, spv::DecorationBuiltIn, {spv::BuiltInFragDepth});
+      out.depthReplacing = true;
+    } else
       // Render-target index (fragment) or varying field index (vertex output).
       b.decorate(var, spv::DecorationLocation, {rf.index});
     if (!rf.argName.empty())

@@ -937,8 +937,11 @@ bool lift(Module &air, const LiftOptions & /*opts*/, SpirvModule &out,
                                ? spv::ExecutionModelVertex
                                : spv::ExecutionModelFragment;
   b.addEntryPoint(em, fnId, "main", li.interfaceIds);
-  if (model.stage == SpirvModule::Fragment)
+  if (model.stage == SpirvModule::Fragment) {
     b.addExecutionMode(fnId, spv::ExecutionModeOriginUpperLeft);
+    if (li.depthReplacing)
+      b.addExecutionMode(fnId, spv::ExecutionModeDepthReplacing);
+  }
   b.addName(fnId, "main");
 
   b.emitFunctionHeader(fnId, voidTy, fnTy);
