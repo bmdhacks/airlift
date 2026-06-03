@@ -5,6 +5,7 @@
 // set+binding / Block decorations) and hands the body walk a map from each
 // llvm::Argument to its global, plus the OpEntryPoint interface id list.
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -20,13 +21,23 @@ struct InterfaceModel;
 
 // One lowered argument: how the body resolves uses of this LLVM arg.
 struct LoweredArg {
-  enum Kind { Input, Buffer, Texture, Sampler } kind = Input;
+  // Combined = a texture+sampler fused into one OpTypeSampledImage global (the
+  // gothic runtime binds samplers by the combined `sampler2D` reflection name,
+  // so we emit combined, not Vulkan-style separate image+sampler). BOTH the
+  // texture and the sampler llvm::Argument map to the same Combined entry.
+  enum Kind { Input, Buffer, Texture, Sampler, Combined } kind = Input;
   unsigned argIndex = 0;
   const llvm::Argument *arg = nullptr;
   uint32_t varId = 0;
   // Input: SSA value type; Buffer: struct type; Texture: image type;
-  // Sampler: sampler type.
+  // Sampler: sampler type; Combined: the OpTypeSampledImage type.
   uint32_t pointeeType = 0;
+  // Combined only: the underlying OpTypeImage (for OpImage-extract on a
+  // texelFetch / get_width path that targets a combined sampled image).
+  uint32_t imageType = 0;
+  // Combined only: the GLSL sampler name with the `_view` suffix stripped
+  // (e.g. "g_pal") — drives the palette texelFetch peephole + diagnostics.
+  std::string baseName;
 };
 
 struct LoweredOutput {

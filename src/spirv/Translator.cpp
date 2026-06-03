@@ -113,6 +113,16 @@ private:
   bool handleCall(CallInst &call);
   bool handleReturn(ReturnInst &ret);
   uint64_t constIndex(const Value *v);
+  // Load the bare OpTypeImage for a texture arg, OpImage-extracting it when the
+  // texture was fused into a combined sampler2D (Combined kind).
+  uint32_t loadImage(const LoweredArg &tex);
+  // Palette harden: rewrite a g_pal/g_globalPal sample as integer texelFetch.
+  // Returns true (and emits into valueMap_[&call]) on the expected SSA idiom;
+  // false (after a loud diagnostic) if the idiom didn't match -> caller falls
+  // back to a normal sample.
+  bool emitPaletteFetch(CallInst &call, const LoweredArg &combined,
+                        uint32_t sampledImageVal, uint32_t resultTy);
+  void paletteShapeMiss(const LoweredArg &combined);
 
   SpirvBuilder &b_;
   TypeMapper &tm_;
@@ -799,16 +809,36 @@ bool BodyWalker::handleCall(CallInst &call) {
   }
   case IntrinsicAction::ImageSample: {
     const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
-    const LoweredArg *smp = li_.find(dyn_cast<Argument>(call.getArgOperand(1)));
-    if (!tex || tex->kind != LoweredArg::Texture || !smp ||
-        smp->kind != LoweredArg::Sampler) {
-      diag_.error("sample_texture: args are not a texture+sampler pair");
-      return false;
+    uint32_t si; // the OpSampledImage value to sample
+    const LoweredArg *combined = nullptr;
+    if (tex && tex->kind == LoweredArg::Combined) {
+      // Fused sampler2D: the global already holds an OpTypeSampledImage.
+      combined = tex;
+      si = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+    } else {
+      const LoweredArg *smp =
+          li_.find(dyn_cast<Argument>(call.getArgOperand(1)));
+      if (!tex || tex->kind != LoweredArg::Texture || !smp ||
+          smp->kind != LoweredArg::Sampler) {
+        diag_.error("sample_texture: args are not a texture+sampler pair");
+        return false;
+      }
+      uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+      uint32_t smpVal = b_.bodyInst(spv::OpLoad, smp->pointeeType, {smp->varId});
+      uint32_t siTy = b_.typeSampledImage(tex->pointeeType);
+      si = b_.bodyInst(spv::OpSampledImage, siTy, {imgVal, smpVal});
     }
-    uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
-    uint32_t smpVal = b_.bodyInst(spv::OpLoad, smp->pointeeType, {smp->varId});
-    uint32_t siTy = b_.typeSampledImage(tex->pointeeType);
-    uint32_t si = b_.bodyInst(spv::OpSampledImage, siTy, {imgVal, smpVal});
+
+    // Palette harden: a g_pal/g_globalPal sample is the indexed-color lookup
+    // that goes black on Mali when left as a normalized `texture()` at mediump.
+    // Rewrite it to integer texelFetch (the only on-device-proven form).
+    if (combined && (combined->baseName == "g_pal" ||
+                     combined->baseName == "g_globalPal")) {
+      if (emitPaletteFetch(call, *combined, si, resultTy))
+        return !failed_;
+      // idiom didn't match -> already warned; fall through to a plain sample.
+    }
+
     uint32_t coord = resolveValue(call.getArgOperand(2));
     // Plain implicit-lod sample, no optional image operands.
     b_.emitWithId(valueMap_[&call], spv::OpImageSampleImplicitLod, resultTy,
@@ -836,12 +866,13 @@ bool BodyWalker::handleCall(CallInst &call) {
     // the _ms variant takes no lod and uses OpImageQuerySize (MS images reject
     // QuerySizeLod). Extract the requested component (0=width, 1=height).
     const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
-    if (!tex || tex->kind != LoweredArg::Texture) {
+    if (!tex || (tex->kind != LoweredArg::Texture &&
+                 tex->kind != LoweredArg::Combined)) {
       diag_.error("image query: arg 0 is not a texture");
       return false;
     }
     b_.addCapability(spv::CapabilityImageQuery);
-    uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+    uint32_t imgVal = loadImage(*tex);
     uint32_t ivec2 = b_.typeVector(b_.typeInt(32, 0), 2);
     uint32_t size;
     if (act.multisample)
@@ -858,11 +889,12 @@ bool BodyWalker::handleCall(CallInst &call) {
     // air.read_texture_2d(tex, ivec2 coord, lod, _) -> OpImageFetch + Lod;
     // the _ms variant is read_texture_2d_ms(tex, coord, sample) -> + Sample.
     const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
-    if (!tex || tex->kind != LoweredArg::Texture) {
+    if (!tex || (tex->kind != LoweredArg::Texture &&
+                 tex->kind != LoweredArg::Combined)) {
       diag_.error("read_texture: arg 0 is not a texture");
       return false;
     }
-    uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+    uint32_t imgVal = loadImage(*tex);
     uint32_t coord = resolveValue(call.getArgOperand(1));
     uint32_t extra = resolveValue(call.getArgOperand(2)); // lod or sample index
     uint32_t mask = act.multisample ? spv::ImageOperandsSampleMask
@@ -874,12 +906,13 @@ bool BodyWalker::handleCall(CallInst &call) {
   case IntrinsicAction::NumSamples: {
     // air.get_num_samples_texture_2d_ms(tex) -> OpImageQuerySamples.
     const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
-    if (!tex || tex->kind != LoweredArg::Texture) {
+    if (!tex || (tex->kind != LoweredArg::Texture &&
+                 tex->kind != LoweredArg::Combined)) {
       diag_.error("get_num_samples: arg 0 is not a texture");
       return false;
     }
     b_.addCapability(spv::CapabilityImageQuery);
-    uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+    uint32_t imgVal = loadImage(*tex);
     b_.emitWithId(valueMap_[&call], spv::OpImageQuerySamples, resultTy, {imgVal});
     return !failed_;
   }
@@ -907,6 +940,87 @@ bool BodyWalker::handleReturn(ReturnInst &ret) {
     }
   }
   b_.bodyInstNoResult(spv::OpReturn, {});
+  return !failed_;
+}
+
+uint32_t BodyWalker::loadImage(const LoweredArg &tex) {
+  uint32_t loaded = b_.bodyInst(spv::OpLoad, tex.pointeeType, {tex.varId});
+  if (tex.kind == LoweredArg::Combined)
+    // The global holds an OpTypeSampledImage; extract the bare image for the
+    // query/fetch op (which reject a sampled image).
+    return b_.bodyInst(spv::OpImage, tex.imageType, {loaded});
+  return loaded;
+}
+
+void BodyWalker::paletteShapeMiss(const LoweredArg &combined) {
+  diag_.warn(
+      "palette sample on '" + combined.baseName +
+      "' did not match the expected normalized-index idiom "
+      "(insertelement <- fmul <- fadd); emitting a plain sample, so the Mali "
+      "palette harden was NOT applied (sprites may go black on device). Did "
+      "the Metal shader idiom change?");
+}
+
+bool BodyWalker::emitPaletteFetch(CallInst &call, const LoweredArg &combined,
+                                  uint32_t sampledImageVal, uint32_t resultTy) {
+  // The indexed-color lookup the Metal compiler emits is a normalized sample:
+  //   coord = insertelement(<undef, 0.5>, fmul(paletteData.x, fadd(raw, eps)), 0)
+  // where `raw` is the byte index already scaled to [0,255] (idx*255). Mali
+  // computes that normalized coord at fp16 mediump -> wrong texel -> discard ->
+  // black sprite. The only device-proven fix is an integer texelFetch of the
+  // rounded index, dropping the *paletteData.x normalize and the +eps bias:
+  //   texelFetch(pal, ivec2(clamp(int(raw + 0.5), 0, textureSize(pal,0).x-1), 0), 0)
+  //
+  // Recover `raw` from the LLVM SSA without any text/spirv-cross dependency.
+  Value *coordV = call.getArgOperand(2);
+  auto *ie = dyn_cast<InsertElementInst>(coordV);
+  if (!ie) {
+    paletteShapeMiss(combined);
+    return false;
+  }
+  auto *fmul = dyn_cast<BinaryOperator>(ie->getOperand(1));
+  if (!fmul || fmul->getOpcode() != Instruction::FMul) {
+    paletteShapeMiss(combined);
+    return false;
+  }
+  // One fmul operand is paletteData.x (the normalize); the other is fadd(raw,eps).
+  Value *raw = nullptr;
+  for (Value *op : {fmul->getOperand(0), fmul->getOperand(1)}) {
+    auto *fadd = dyn_cast<BinaryOperator>(op);
+    if (fadd && fadd->getOpcode() == Instruction::FAdd) {
+      raw = fadd->getOperand(0);
+      break;
+    }
+  }
+  if (!raw) {
+    paletteShapeMiss(combined);
+    return false;
+  }
+
+  // --- shape confirmed; emit the integer texelFetch ------------------------
+  uint32_t floatTy = b_.typeFloat(32);
+  uint32_t intTy = b_.typeInt(32, 1); // signed (texelFetch coord / textureSize)
+  uint32_t ivec2Ty = b_.typeVector(intTy, 2);
+
+  uint32_t rawId = resolveValue(raw);
+  uint32_t half = b_.constFloat(floatTy, 0.5f);
+  uint32_t biased = b_.bodyInst(spv::OpFAdd, floatTy, {rawId, half});
+  uint32_t idx = b_.bodyInst(spv::OpConvertFToS, intTy, {biased});
+
+  uint32_t img = b_.bodyInst(spv::OpImage, combined.imageType, {sampledImageVal});
+  b_.addCapability(spv::CapabilityImageQuery);
+  uint32_t lod0 = b_.constInt(intTy, 0);
+  uint32_t size = b_.bodyInst(spv::OpImageQuerySizeLod, ivec2Ty, {img, lod0});
+  uint32_t width = b_.bodyInst(spv::OpCompositeExtract, intTy, {size, 0});
+  uint32_t one = b_.constInt(intTy, 1);
+  uint32_t maxIdx = b_.bodyInst(spv::OpISub, intTy, {width, one});
+  uint32_t zero = b_.constInt(intTy, 0);
+  uint32_t clamped = b_.bodyInst(spv::OpExtInst, intTy,
+                                 {glslSet_, GLSLstd450SClamp, idx, zero, maxIdx});
+  uint32_t coordI =
+      b_.bodyInst(spv::OpCompositeConstruct, ivec2Ty, {clamped, zero});
+  b_.emitWithId(valueMap_[&call], spv::OpImageFetch, resultTy,
+                {img, coordI, spv::ImageOperandsLodMask, lod0});
   return !failed_;
 }
 

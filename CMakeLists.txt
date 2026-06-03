@@ -72,6 +72,12 @@ target_link_libraries(airlift_core PUBLIC
   SPIRV-Tools-static
   SPIRV-Tools-opt
   SPIRV-Headers::SPIRV-Headers)
+# `airlift build` finishes lifted SPIR-V to GLSL ES + reflection via SPIRV-Cross.
+# Only src/build/GlslEmit.cpp includes these headers (its bundled spv:: enum
+# clashes with our SPIRV-Headers spv::, so it is the sole SPIRV-Cross TU).
+target_link_libraries(airlift_core PUBLIC
+  spirv-cross-glsl
+  spirv-cross-reflect)
 target_compile_options(airlift_core PRIVATE -Wall -Wextra)
 
 # --- airlift binary ---------------------------------------------------------

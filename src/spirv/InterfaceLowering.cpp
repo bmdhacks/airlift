@@ -8,12 +8,51 @@
 
 #include "llvm/IR/Argument.h"
 
+#include <map>
+#include <string>
+
 using namespace llvm;
 
 namespace airlift {
 
+namespace {
+
+// Strip the Metal `_view` suffix off a texture arg name to get the combined
+// GLSL sampler name the gothic runtime binds against (g_tex_view -> g_tex).
+std::string combinedName(const std::string &texArgName) {
+  static const std::string suffix = "_view";
+  if (texArgName.size() > suffix.size() &&
+      texArgName.compare(texArgName.size() - suffix.size(), suffix.size(),
+                         suffix) == 0)
+    return texArgName.substr(0, texArgName.size() - suffix.size());
+  return texArgName;
+}
+
+// The sampler-name set the gothic reflection JSON / gl_program.cpp bind by name.
+bool isKnownSamplerName(const std::string &n) {
+  return n == "g_tex" || n == "g_pal" || n == "g_globalPal" || n == "g_depth" ||
+         n == "g_texScreen";
+}
+
+} // namespace
+
 bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm,
                     LoweredInterface &out, Diagnostics &diag) {
+  // Pair each texture with its co-bound sampler by air.location_index[0]
+  // (stored in ArgInterface::binding). The gothic runtime binds samplers by the
+  // combined `sampler2D` reflection name, so a paired texture+sampler fuses into
+  // ONE OpTypeSampledImage global. Across the whole Mina corpus every sampled
+  // texture has exactly one same-binding sampler (1:1); a hypothetical
+  // texelFetch-only texture with no sampler falls through to the separate
+  // OpTypeImage path below.
+  std::map<int, const ArgInterface *> texByBinding, sampByBinding;
+  for (const ArgInterface &a : model.args) {
+    if (a.role == Role::Texture && a.binding >= 0)
+      texByBinding[a.binding] = &a;
+    else if (a.role == Role::Sampler && a.binding >= 0)
+      sampByBinding[a.binding] = &a;
+  }
+
   // --- inputs / resources (function arguments) ------------------------------
   for (const ArgInterface &a : model.args) {
     switch (a.role) {
@@ -68,6 +107,37 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
       uint32_t imgTy = tm.mapImageType(a.argTypeName);
       if (!imgTy)
         return false;
+      auto sit = a.binding >= 0 ? sampByBinding.find(a.binding)
+                                : sampByBinding.end();
+      if (sit != sampByBinding.end()) {
+        // Combined: fuse this texture with its co-bound sampler into one
+        // OpTypeSampledImage global. spirv-cross renders it as a GLSL
+        // `uniform sampler2D <name>;` and reflects it under "textures", which
+        // is exactly what gl_program.cpp binds by name.
+        const ArgInterface &samp = *sit->second;
+        uint32_t siTy = b.typeSampledImage(imgTy);
+        uint32_t ptrTy =
+            b.typePointer(spv::StorageClassUniformConstant, siTy);
+        uint32_t var =
+            b.globalVariable(ptrTy, spv::StorageClassUniformConstant);
+        b.decorate(var, spv::DecorationDescriptorSet, {0});
+        b.decorate(var, spv::DecorationBinding,
+                   {static_cast<uint32_t>(a.binding)});
+        std::string name = combinedName(a.argName);
+        if (!isKnownSamplerName(name))
+          diag.warn("combined sampler name '" + name +
+                    "' is not a known gothic binding (g_tex/g_pal/g_globalPal/"
+                    "g_depth/g_texScreen) — runtime may leave it unbound");
+        b.addName(var, name);
+        // BOTH the texture and the sampler llvm::Argument resolve to this one
+        // var (the body's ImageSample looks up either operand).
+        out.args.push_back({LoweredArg::Combined, a.argIndex, a.arg, var, siTy,
+                            imgTy, name});
+        out.args.push_back({LoweredArg::Combined, samp.argIndex, samp.arg, var,
+                            siTy, imgTy, name});
+        break;
+      }
+      // Separate image (no co-bound sampler: texelFetch / get_width only).
       uint32_t ptrTy = b.typePointer(spv::StorageClassUniformConstant, imgTy);
       uint32_t var = b.globalVariable(ptrTy, spv::StorageClassUniformConstant);
       // DescriptorSet is always 0: the second air.location_index int is a Metal
@@ -84,6 +154,10 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
       break;
     }
     case Role::Sampler: {
+      // Paired samplers are registered as Combined by their texture above; emit
+      // no standalone OpTypeSampler global for them.
+      if (a.binding >= 0 && texByBinding.count(a.binding))
+        break;
       uint32_t sampTy = b.typeSampler();
       uint32_t ptrTy = b.typePointer(spv::StorageClassUniformConstant, sampTy);
       uint32_t var = b.globalVariable(ptrTy, spv::StorageClassUniformConstant);
