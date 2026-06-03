@@ -31,6 +31,20 @@ namespace airlift {
 
 namespace {
 
+// A metal::matrix is `{ [C x <R x float>] }` — a struct wrapping one column
+// array. SPIR-V models the member directly as OpTypeMatrix (indexed by column),
+// so this wrapper struct is transparent when remapping a GEP to an access chain.
+bool isMatrixWrapper(const Type *t) {
+  const auto *st = dyn_cast<StructType>(t);
+  if (!st || st->getNumElements() != 1)
+    return false;
+  const auto *at = dyn_cast<ArrayType>(st->getElementType(0));
+  if (!at)
+    return false;
+  const auto *vt = dyn_cast<FixedVectorType>(at->getElementType());
+  return vt && vt->getElementType()->isFloatTy();
+}
+
 // Walks one straight-line function body, emitting SPIR-V into `b`.
 class BodyWalker {
 public:
@@ -148,6 +162,20 @@ bool BodyWalker::translate(Instruction &I) {
     valueMap_[&I] = b_.bodyInst(spv::OpCompositeInsert, ty, {elt, vec, idx});
     return !failed_;
   }
+  case Instruction::ShuffleVector: {
+    auto &sv = cast<ShuffleVectorInst>(I);
+    uint32_t ty = tm_.mapValueType(sv.getType());
+    uint32_t v1 = resolveValue(sv.getOperand(0));
+    // Operand 1 is usually undef (splats reference only operand-0 lanes), but
+    // OpVectorShuffle still needs two vector operands — reuse v1.
+    Value *op1 = sv.getOperand(1);
+    uint32_t v2 = isa<UndefValue>(op1) ? v1 : resolveValue(op1);
+    std::vector<uint32_t> ops = {v1, v2};
+    for (int m : sv.getShuffleMask())
+      ops.push_back(m < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(m));
+    valueMap_[&I] = b_.bodyInst(spv::OpVectorShuffle, ty, ops);
+    return !failed_;
+  }
   case Instruction::InsertValue: {
     auto &iv = cast<InsertValueInst>(I);
     std::vector<uint32_t> fields;
@@ -186,23 +214,49 @@ bool BodyWalker::translate(Instruction &I) {
     const LoweredArg *base =
         li_.find(dyn_cast<Argument>(gep.getPointerOperand()));
     if (!base || base->kind != LoweredArg::Buffer) {
-      diag_.error("getelementptr base is not a known buffer argument (M2)");
+      diag_.error("getelementptr base is not a known buffer argument");
       return false;
     }
-    // Drop the leading pointer-deref index; the rest select struct members.
-    std::vector<uint32_t> indexIds;
+    // Walk the LLVM aggregate types alongside the indices, emitting access-chain
+    // indices as 32-bit constants (never i64 — that would need the Int64 cap).
+    // The leading i64 0 pointer deref is consumed without an index; a
+    // metal::matrix wrapper struct is transparent (its i32 0 is dropped) so a
+    // matrix maps to a single SPIR-V column index.
+    uint32_t u32 = b_.typeInt(32, 0);
+    std::vector<uint32_t> ops = {base->varId};
+    Type *cur = gep.getSourceElementType();
     bool first = true;
     for (auto it = gep.idx_begin(); it != gep.idx_end(); ++it) {
-      if (first) { // the i64 0 pointer index
+      if (first) { // i64 0 pointer deref
         first = false;
         continue;
       }
-      indexIds.push_back(resolveValue(it->get()));
+      Value *idxV = it->get();
+      if (auto *st = dyn_cast<StructType>(cur)) {
+        if (isMatrixWrapper(st)) {
+          cur = st->getElementType(0); // descend into the column array
+          continue;                    // drop the transparent i32 0
+        }
+        uint64_t m = constIndex(idxV);
+        ops.push_back(b_.constInt(u32, static_cast<uint32_t>(m)));
+        cur = st->getElementType(static_cast<unsigned>(m));
+      } else if (auto *at = dyn_cast<ArrayType>(cur)) {
+        ops.push_back(b_.constInt(u32, static_cast<uint32_t>(constIndex(idxV))));
+        cur = at->getElementType();
+      } else if (auto *vt = dyn_cast<FixedVectorType>(cur)) {
+        ops.push_back(b_.constInt(u32, static_cast<uint32_t>(constIndex(idxV))));
+        cur = vt->getElementType();
+      } else {
+        diag_.error("unsupported getelementptr index path");
+        return false;
+      }
+      if (failed_)
+        return false;
     }
-    uint32_t pointee = tm_.mapValueType(gep.getResultElementType());
+    uint32_t pointee = tm_.mapValueType(cur);
+    if (!pointee)
+      return false;
     uint32_t ptrTy = b_.typePointer(spv::StorageClassUniform, pointee);
-    std::vector<uint32_t> ops = {base->varId};
-    ops.insert(ops.end(), indexIds.begin(), indexIds.end());
     valueMap_[&I] = b_.bodyInst(spv::OpAccessChain, ptrTy, ops);
     return !failed_;
   }
@@ -293,10 +347,6 @@ bool lift(Module &air, const LiftOptions & /*opts*/, SpirvModule &out,
   InterfaceModel model;
   if (!decodeInterface(air, model, diag))
     return false;
-  if (model.stage != SpirvModule::Fragment) {
-    diag.error("M2 supports fragment shaders only (vertex is M3)");
-    return false;
-  }
 
   SpirvBuilder b;
   TypeMapper tm(b, diag);
@@ -313,8 +363,12 @@ bool lift(Module &air, const LiftOptions & /*opts*/, SpirvModule &out,
   uint32_t voidTy = b.typeVoid();
   uint32_t fnTy = b.typeFunction(voidTy);
   uint32_t fnId = b.allocId();
-  b.addEntryPoint(spv::ExecutionModelFragment, fnId, "main", li.interfaceIds);
-  b.addExecutionMode(fnId, spv::ExecutionModeOriginUpperLeft);
+  spv::ExecutionModel em = model.stage == SpirvModule::Vertex
+                               ? spv::ExecutionModelVertex
+                               : spv::ExecutionModelFragment;
+  b.addEntryPoint(em, fnId, "main", li.interfaceIds);
+  if (model.stage == SpirvModule::Fragment)
+    b.addExecutionMode(fnId, spv::ExecutionModeOriginUpperLeft);
   b.addName(fnId, "main");
 
   b.emitFunctionHeader(fnId, voidTy, fnTy);

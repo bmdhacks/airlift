@@ -39,6 +39,16 @@ uint32_t TypeMapper::mapTypeName(StringRef name) {
     return b_.typeVector(f32, 3);
   if (name == "float4")
     return b_.typeVector(f32, 4);
+  // Matrices: "floatCxR" => C columns, each a vector of R floats. SPIR-V
+  // OpTypeMatrix takes (columnType, columnCount).
+  if (name.starts_with("float")) {
+    StringRef dims = name.drop_front(5); // after "float"
+    size_t x = dims.find('x');
+    unsigned cols = 0, rows = 0;
+    if (x != StringRef::npos && !dims.take_front(x).getAsInteger(10, cols) &&
+        !dims.drop_front(x + 1).getAsInteger(10, rows) && cols && rows)
+      return b_.typeMatrix(b_.typeVector(f32, rows), cols);
+  }
   diag_.error("unsupported UBO member type '" + name.str() + "'");
   return 0;
 }
@@ -68,9 +78,17 @@ uint32_t TypeMapper::mapUboStruct(const ArgInterface &arg) {
   }
   uint32_t structId = b_.typeStruct(memberTypes);
   b_.decorate(structId, spv::DecorationBlock);
-  for (unsigned i = 0; i < arg.uboMembers.size(); ++i)
+  for (unsigned i = 0; i < arg.uboMembers.size(); ++i) {
     b_.memberDecorate(structId, i, spv::DecorationOffset,
                       {arg.uboMembers[i].offset});
+    // Matrix members (e.g. "float4x4") need explicit majorness + column stride
+    // to be a valid explicitly-laid-out Block member. std140 column stride is
+    // 16 bytes for any matrix with <= 4 rows (the only kind in this corpus).
+    if (arg.uboMembers[i].typeName.find('x') != std::string::npos) {
+      b_.memberDecorate(structId, i, spv::DecorationColMajor);
+      b_.memberDecorate(structId, i, spv::DecorationMatrixStride, {16});
+    }
+  }
   return structId;
 }
 

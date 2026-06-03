@@ -54,6 +54,7 @@ public:
   uint32_t typeFloat(uint32_t width = 32);
   uint32_t typeInt(uint32_t width, uint32_t signedness);
   uint32_t typeVector(uint32_t elem, uint32_t count);
+  uint32_t typeMatrix(uint32_t colType, uint32_t colCount);
   uint32_t typePointer(spv::StorageClass sc, uint32_t pointee);
   uint32_t typeFunction(uint32_t ret, llvm::ArrayRef<uint32_t> params = {});
   uint32_t typeImage(uint32_t sampledType, spv::Dim dim, uint32_t depth,

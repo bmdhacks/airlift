@@ -28,8 +28,12 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
         return false;
       uint32_t ptrTy = b.typePointer(spv::StorageClassInput, valTy);
       uint32_t var = b.globalVariable(ptrTy, spv::StorageClassInput);
-      // Varying Location: TEXCOORD/user index for now (see PLAN open item).
-      int loc = a.userIndex >= 0 ? a.userIndex : a.location;
+      // Varying Location. Vertex inputs carry an explicit attribute location
+      // (air.location_index[0], stored in a.binding). Fragment-input varyings
+      // have none, so use the argument index (= the I/O struct field index),
+      // which matches the producing vertex shader's output Location.
+      int loc = a.role == Role::VertexInput ? a.binding
+                                            : static_cast<int>(a.argIndex);
       if (loc >= 0)
         b.decorate(var, spv::DecorationLocation, {static_cast<uint32_t>(loc)});
       if (!a.argName.empty())
@@ -44,9 +48,11 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
         return false;
       uint32_t ptrTy = b.typePointer(spv::StorageClassUniform, structTy);
       uint32_t var = b.globalVariable(ptrTy, spv::StorageClassUniform);
-      if (a.set >= 0)
-        b.decorate(var, spv::DecorationDescriptorSet,
-                   {static_cast<uint32_t>(a.set)});
+      // DescriptorSet is always 0: the second air.location_index int is a Metal
+      // arg-tier count, not a Vulkan set. Binding = air.location_index[0].
+      // gothic remaps these to GL slots at runtime via the reflection JSON, so
+      // the absolute numbers need not match the Vulkan-build oracle.
+      b.decorate(var, spv::DecorationDescriptorSet, {0});
       if (a.binding >= 0)
         b.decorate(var, spv::DecorationBinding,
                    {static_cast<uint32_t>(a.binding)});
@@ -64,9 +70,11 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
         return false;
       uint32_t ptrTy = b.typePointer(spv::StorageClassUniformConstant, imgTy);
       uint32_t var = b.globalVariable(ptrTy, spv::StorageClassUniformConstant);
-      if (a.set >= 0)
-        b.decorate(var, spv::DecorationDescriptorSet,
-                   {static_cast<uint32_t>(a.set)});
+      // DescriptorSet is always 0: the second air.location_index int is a Metal
+      // arg-tier count, not a Vulkan set. Binding = air.location_index[0].
+      // gothic remaps these to GL slots at runtime via the reflection JSON, so
+      // the absolute numbers need not match the Vulkan-build oracle.
+      b.decorate(var, spv::DecorationDescriptorSet, {0});
       if (a.binding >= 0)
         b.decorate(var, spv::DecorationBinding,
                    {static_cast<uint32_t>(a.binding)});
@@ -79,9 +87,11 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
       uint32_t sampTy = b.typeSampler();
       uint32_t ptrTy = b.typePointer(spv::StorageClassUniformConstant, sampTy);
       uint32_t var = b.globalVariable(ptrTy, spv::StorageClassUniformConstant);
-      if (a.set >= 0)
-        b.decorate(var, spv::DecorationDescriptorSet,
-                   {static_cast<uint32_t>(a.set)});
+      // DescriptorSet is always 0: the second air.location_index int is a Metal
+      // arg-tier count, not a Vulkan set. Binding = air.location_index[0].
+      // gothic remaps these to GL slots at runtime via the reflection JSON, so
+      // the absolute numbers need not match the Vulkan-build oracle.
+      b.decorate(var, spv::DecorationDescriptorSet, {0});
       if (a.binding >= 0)
         b.decorate(var, spv::DecorationBinding,
                    {static_cast<uint32_t>(a.binding)});
@@ -100,10 +110,11 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
     }
   }
 
-  // --- outputs (render targets) ---------------------------------------------
+  // --- outputs (render targets / vertex position + varyings) ----------------
   for (const ReturnField &rf : model.outputs) {
-    if (rf.role != Role::RenderTarget) {
-      diag.warn("unhandled output role (M2); skipped");
+    if (rf.role != Role::Position && rf.role != Role::RenderTarget &&
+        rf.role != Role::VertexOutput) {
+      diag.warn("unhandled output role; skipped");
       continue;
     }
     uint32_t valTy = tm.mapTypeName(rf.argTypeName);
@@ -111,7 +122,13 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
       return false;
     uint32_t ptrTy = b.typePointer(spv::StorageClassOutput, valTy);
     uint32_t var = b.globalVariable(ptrTy, spv::StorageClassOutput);
-    b.decorate(var, spv::DecorationLocation, {rf.index});
+    if (rf.role == Role::Position)
+      // Vertex clip-space position -> gl_Position (BuiltIn, no Location). No
+      // Y-flip: gothic's runtime appends it at load.
+      b.decorate(var, spv::DecorationBuiltIn, {spv::BuiltInPosition});
+    else
+      // Render-target index (fragment) or varying field index (vertex output).
+      b.decorate(var, spv::DecorationLocation, {rf.index});
     if (!rf.argName.empty())
       b.addName(var, rf.argName);
     out.outputs.push_back({rf.index, var, valTy});

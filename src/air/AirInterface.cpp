@@ -90,10 +90,14 @@ void parseStructTypeInfo(const MDNode *node, std::vector<UboMember> &members) {
   }
 }
 
-// Decode one entry node into either an arg or output. The two shapes differ:
-//   input arg:     {i32 argIndex, "air.<role>", ... }        (index leads)
-//   render target: {"air.render_target", i32 idx, i32 _, ...} (role leads)
-// so we locate the role string by scanning, not by a fixed position.
+// Decode one entry node into either an arg or output. The two shapes differ in
+// whether the role string or the arg index leads operand 0:
+//   input arg:       {i32 argIndex, "air.<role>", ... }          (index leads)
+//   render target:   {"air.render_target", i32 idx, i32 _, ...}  (role leads)
+//   vertex out/pos:  {"air.position"|"air.vertex_output", ... }  (role leads, no idx)
+// So role-leading (rolePos == 0) => output; index-leading => input arg. This is
+// also what disambiguates air.position: fragment FragCoord is an index-leading
+// input, while vertex Position is a role-leading output.
 void decodeEntry(const MDNode *node, Function *entry, InterfaceModel &out) {
   unsigned n = node->getNumOperands();
   if (n == 0)
@@ -102,28 +106,36 @@ void decodeEntry(const MDNode *node, Function *entry, InterfaceModel &out) {
   // Find the role string (first recognized air.* role), scanning all operands.
   Role role = Role::Unknown;
   unsigned rolePos = 0;
+  bool foundRole = false;
   for (unsigned i = 0; i < n; ++i) {
     if (isMdStr(node->getOperand(i))) {
       Role r = roleFromString(mdStr(node->getOperand(i)));
       if (r != Role::Unknown) {
         role = r;
         rolePos = i;
+        foundRole = true;
         break;
       }
     }
   }
 
-  if (role == Role::RenderTarget) {
+  // Role-leading entry => an output (render target / vertex position / varying).
+  if (foundRole && rolePos == 0) {
     ReturnField rf;
     rf.role = role;
-    // The render-target slot is the first int after the role string.
+    // Render targets carry an explicit slot int after the role; vertex outputs
+    // don't, so fall back to discovery order (= the return-struct field index).
+    bool haveIndex = false;
     for (unsigned i = rolePos + 1; i < n; ++i) {
       uint64_t v = 0;
       if (mdInt(node->getOperand(i), v)) {
         rf.index = static_cast<unsigned>(v);
+        haveIndex = true;
         break;
       }
     }
+    if (!haveIndex)
+      rf.index = static_cast<unsigned>(out.outputs.size());
     for (unsigned i = rolePos + 1; i < n; ++i) {
       StringRef key = mdStr(node->getOperand(i));
       if (key == "air.arg_type_name" && i + 1 < n)

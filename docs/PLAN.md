@@ -190,10 +190,24 @@ criterion (1) + manual structural review only. M7 scores them separately.
   Still-open (per the plan's open items, hard gate is val+body not these integers): varying
   `Location` numbering (we emit the TEXCOORD/user index → 0; oracle has 1) and set/binding field
   order — both to be reconciled against the oracle `.spv` reflection in M3/M7.
-- **M3 — Straight-line vertex (`copy.vert`, matrices).** Vertex stage (vertex_input Locations,
-  `BuiltIn Position`, varying outputs), matrix UBO members, GEP-path remap for columns, fadd/fmul
-  vector chains, shuffle splats, multi-field return. *Exit:* validates; matches `copy.vert.glsl`;
-  position is `gl_Position` with **no** Y-flip; varying Locations match the fragment side.
+- **M3 — Straight-line vertex (`copy.vert`, matrices). ✅ DONE.** Vertex stage end-to-end:
+  `AirInterface` now classifies entries by *role position* (role-leading ⇒ output) so vertex
+  `air.position`/`air.vertex_output` lower to a `BuiltIn Position` output + a varying; `TypeMapper`
+  parses `floatCxR` → `OpTypeMatrix` and decorates matrix UBO members `ColMajor`+`MatrixStride 16`;
+  the GEP handler became a type-walking access-chain builder that makes the `metal::matrix` wrapper
+  struct transparent (matrix indexed by one column) and emits 32-bit indices; added
+  `shufflevector`→`OpVectorShuffle`; `lift()` branches Fragment/Vertex execution model.
+  *Exit met:* `spirv-val` passes; `spirv-cross --reflect` matches the oracle (inputs `pos`@0/`uv`@1,
+  varying out `uv`@1, UBO `mat4@0`/`mat4@64`/`vec4@128`, `matrix_stride 16`); GLSL interface is
+  identical to `copy.vert.glsl`, `gl_Position` with **no** Y-flip, `uv` passthrough — the body is a
+  faithful transcription of Metal's already-optimized column-splat expansion of `proj·view·pos`
+  (semantically equal to the golden's `wvp = proj*view; wvp*pos`). **Resolved policies (vs M2's open
+  items):** (1) **varying Location = I/O struct field index** (vertex-output list order /
+  fragment-input arg index), *not* the `user(TEXCOORD)` index — this also moved `copy.frag`'s `uv`
+  input from Location 0→1, matching its oracle and linking the two stages. (2) **set/binding are not
+  matched to the oracle**: emit `DescriptorSet 0`, `Binding = air.location_index[0]` (the second int
+  is a Metal arg-tier count, not a Vulkan set); gothic remaps at runtime, so the absolute numbers are
+  not a gate.
 - **M4 — Intrinsic/conversion breadth (no new control flow).** Widen Table 1 (`dot`, `mix`,
   `fast_clamp/fmax/floor/fabs/sin/rsqrt/fmod`, `sign`, `dfdx/dfdy/fwidth`, `read_texture_2d`, image
   queries, all `convert.*`, cube sample) + `ImageQuery` capability. *Representative:* single-block

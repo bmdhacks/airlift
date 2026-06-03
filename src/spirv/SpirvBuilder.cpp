@@ -148,6 +148,15 @@ uint32_t SpirvBuilder::typeVector(uint32_t elem, uint32_t count) {
                 });
 }
 
+uint32_t SpirvBuilder::typeMatrix(uint32_t colType, uint32_t colCount) {
+  return cached("mat:" + std::to_string(colType) + ":" +
+                    std::to_string(colCount),
+                [&](uint32_t id) {
+                  emitInst(typesConstsGlobals_, spv::OpTypeMatrix,
+                           {id, colType, colCount});
+                });
+}
+
 uint32_t SpirvBuilder::typePointer(spv::StorageClass sc, uint32_t pointee) {
   return cached("ptr:" + std::to_string(static_cast<uint32_t>(sc)) + ":" +
                     std::to_string(pointee),
