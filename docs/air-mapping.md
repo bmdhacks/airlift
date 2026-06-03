@@ -23,17 +23,17 @@ emit `OpExtInst`). Texture ops map to core image instructions. `fast_*` are just
 fast-math variants of standard math (fast-math is enabled module-wide via
 `air.compile.fast_math_enable`).
 
-**Status (after M4):** the SPIR-V column below is implemented for every row **except**
-`discard_fragment` (M5), `read_texture_2d`/`_ms` (`OpImageFetch`), and the MS image queries /
-`get_num_samples_*_ms` (`OpImageQuerySamples` + multisample image type) — all owned by **M6**.
-Rows reachable in single-block shaders are golden-verified; the math/derivative/`convert.*` rows
-that occur only in CFG shaders are implemented over the same proven lowering paths and
-`spirv-val`-clean, with end-to-end golden coverage landing as their shaders lift (M5–M7).
+**Status (after M7 — all milestones complete):** **every row in this table is implemented and
+`spirv-val`-clean across the whole 117-shader corpus.** `discard_fragment` → `OpKill` always (landed
+M5; GLSL ES 3.10 has no demote). `read_texture_2d`/`_ms` → `OpImageFetch` (+ `Lod`/`Sample`), the MS
+image queries → `OpImageQuerySize` (no Lod), and `get_num_samples_*_ms` → `OpImageQuerySamples` with a
+multisample image type (`MS=1`) all landed M6. The full-corpus sweep (`tests/sweep.py`) confirms:
+val 117/117; reflection-match 114/114 oracle-backed shaders (interface matches the Vulkan oracle).
 
 | AIR intrinsic | uses | SPIR-V (proposed) | notes |
 |---|---:|---|---|
 | `air.sample_texture_2d.v4f32` | 258 | `OpImageSampleImplicitLod` | combined via `OpSampledImage(image, sampler)`; args carry coord, offset, bias, lod |
-| `air.discard_fragment` | 249 | `OpKill` (or `OpDemoteToHelperInvocation`) | alpha-test / CLIP variants |
+| `air.discard_fragment` | 249 | `OpKill` | alpha-test / CLIP variants; **always OpKill** (ES 3.10 has no demote) |
 | `air.dot.v3f32` | 65 | `OpDot` | |
 | `air.fast_fmax.f32` | 48 | ext `FMax` | |
 | `air.fast_clamp.f32` | 42 | ext `FClamp` | |
@@ -124,8 +124,13 @@ Standard SSA. The only non-trivial one is `phi` (→ structured control flow).
 | `add` | 17 | `OpIAdd` |
 | `icmp` | 2 | `OpIEqual` / `OpS*`/`OpU*` |
 
-Plus terminators/calls not shown: `ret` → `OpReturn(Value)`; `call @air.*` → Table 1;
-`br`/cond-`br` → `OpBranch`/`OpBranchConditional` (with merge instructions).
+Plus terminators/calls not shown: `ret` → `OpReturn(Value)` (struct returns stored field-by-field
+to render-target / `gl_Position` / `gl_FragDepth` outputs); `call @air.*` → Table 1; `br`/cond-`br`
+→ `OpBranch`/`OpBranchConditional` (preceded by `OpSelectionMerge`/`OpLoopMerge`); `switch` →
+`OpSelectionMerge` + `OpSwitch` (fullscreen-triangle vertex shaders). **All implemented and corpus-
+clean as of M7** — including the loop structurizer (`OpLoopMerge` via synthetic header/merge blocks)
+and shared-merge normalization. `add`/`sub`/`mul` → `OpIAdd`/`OpISub`/`OpIMul`; `icmp` full predicate
+set; `mul`/`sub` appear in the MS loop shader.
 
 **Type-selection caveat:** SPIR-V requires the *right* opcode per operand type (e.g.
 `fmul` of vec×scalar is `OpVectorTimesScalar`, not `OpFMul`). LLVM's typed IR gives you
