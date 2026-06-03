@@ -1,9 +1,10 @@
 #pragma once
-// MetallibReader — unwrap a .metallib (MTLB container) into its AIR bitcode blobs.
+// Metallib — unwrap a .metallib (MTLB container) into its AIR bitcode blobs.
 //
-// NOT YET IMPLEMENTED in C++. The format is documented in docs/references.md and
-// already implemented in tools/extract_metallib.py (proven against the corpus);
-// port that here. Each blob is plain LLVM bitcode -> feed to AirModule::parse.
+// The format is documented in docs/references.md; the implementation in
+// src/metallib/MetallibReader.cpp is a 1:1 port of tools/extract_metallib.py
+// (the parity oracle, proven against the corpus). Each blob is plain LLVM
+// bitcode -> feed to AirModule::parseBuffer.
 #include <cstdint>
 #include <string>
 #include <vector>

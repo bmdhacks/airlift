@@ -1,4 +1,4 @@
-#include "metallib/MetallibReader.h"
+#include "airlift/Metallib.h"
 
 namespace airlift {
 

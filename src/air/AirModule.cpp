@@ -1,4 +1,4 @@
-#include "air/AirModule.h"
+#include "airlift/AirModule.h"
 
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"

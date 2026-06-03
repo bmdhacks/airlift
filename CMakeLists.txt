@@ -20,7 +20,7 @@ add_definitions(${LLVM_DEFINITIONS})
 
 # Map the LLVM components we use to concrete link libraries.
 llvm_map_components_to_libnames(AIRLIFT_LLVM_LIBS
-  core support bitreader irreader bitwriter)
+  core support bitreader irreader bitwriter analysis)
 
 # --- Vendored SPIRV stack ---------------------------------------------------
 # airlift is fully self-contained: it builds its own SPIRV-Headers, SPIRV-Tools,
@@ -51,18 +51,34 @@ add_subdirectory(vendor/SPIRV-Headers)
 add_subdirectory(vendor/SPIRV-Tools)
 add_subdirectory(vendor/SPIRV-Cross)
 
-# --- airlift binary ---------------------------------------------------------
-file(GLOB_RECURSE AIRLIFT_SOURCES CONFIGURE_DEPENDS
+# --- airlift_core library ---------------------------------------------------
+# All translation logic compiles into a static lib so the CLI *and* tests/tools
+# can link the engine. Everything under src/ except the CLI entry point.
+file(GLOB_RECURSE AIRLIFT_CORE_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/src/*.cpp")
+list(REMOVE_ITEM AIRLIFT_CORE_SOURCES "${CMAKE_SOURCE_DIR}/src/main.cpp")
 
-add_executable(airlift ${AIRLIFT_SOURCES})
-target_include_directories(airlift PRIVATE "${CMAKE_SOURCE_DIR}/src")
+add_library(airlift_core STATIC ${AIRLIFT_CORE_SOURCES})
+# Public API lives in include/airlift/; private (cross-module) headers in src/.
+target_include_directories(airlift_core
+  PUBLIC  "${CMAKE_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_SOURCE_DIR}/src")
 # SPIRV-Tools brings spirv-tools/libspirv.hpp + optimizer.hpp; SPIRV-Headers
 # brings spirv/unified1/spirv.hpp + GLSL.std.450.h — both via INTERFACE includes
-# on the linked targets, so no manual include paths are needed.
-target_link_libraries(airlift PRIVATE
+# on the linked targets, so no manual include paths are needed. Linked PUBLIC so
+# the boundary is stable; M1 itself pulls no SPIRV symbols (dormant until M2).
+target_link_libraries(airlift_core PUBLIC
   ${AIRLIFT_LLVM_LIBS}
   SPIRV-Tools-static
   SPIRV-Tools-opt
   SPIRV-Headers::SPIRV-Headers)
+target_compile_options(airlift_core PRIVATE -Wall -Wextra)
+
+# --- airlift binary ---------------------------------------------------------
+# Thin CLI shell over airlift_core.
+add_executable(airlift "${CMAKE_SOURCE_DIR}/src/main.cpp")
+target_link_libraries(airlift PRIVATE airlift_core)
+# airlift_core's public include/ propagates; the CLI also reaches a few private
+# src/ headers (e.g. spirv/Translator.h) until they are promoted in M2.
+target_include_directories(airlift PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_compile_options(airlift PRIVATE -Wall -Wextra)

@@ -9,7 +9,8 @@
 #include <string>
 #include <vector>
 
-#include "air/AirModule.h"
+#include "airlift/AirModule.h"
+#include "airlift/Metallib.h"
 #include "spirv/Translator.h"
 
 #include "llvm/IR/Function.h"
