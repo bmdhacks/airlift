@@ -14,8 +14,11 @@ BASE="${1:?usage: run_golden.sh <shader-base>  (e.g. copy.frag)}"
 
 CORPUS="${AIRLIFT_CORPUS:-$HOME/darling/games/mina/extracted/mac_msl_shaders}"
 GOLDEN="${AIRLIFT_GOLDEN:-$HOME/darling/ports/gothic/shaders_gles}"
-SPIRV_CROSS="${SPIRV_CROSS:-$HOME/darling/vendor/SPIRV-Cross/build/spirv-cross}"
 AIRLIFT="${AIRLIFT:-./build/airlift}"
+# Default to airlift's own vendored, version-pinned tools (built under build/);
+# both are overridable via env. See vendor/ + CMakeLists.txt.
+SPIRV_CROSS="${SPIRV_CROSS:-./build/vendor/SPIRV-Cross/spirv-cross}"
+SPIRV_VAL="${SPIRV_VAL:-./build/vendor/SPIRV-Tools/tools/spirv-val}"
 TOOLS="$(cd "$(dirname "$0")/.." && pwd)/tools"
 
 work="$(mktemp -d)"
@@ -33,9 +36,12 @@ air="$(ls "$work"/*.air | head -1)"
 # 2. AIR -> SPIR-V  (the airlift step under construction)
 "$AIRLIFT" lift "$air" -o "$work/out.spv"
 
-# 3. SPIR-V -> GLSL ES 3.10  (reused, unmodified)
+# 3. validate the module before trusting it downstream
+"$SPIRV_VAL" "$work/out.spv"
+
+# 4. SPIR-V -> GLSL ES 3.10  (reused, unmodified)
 "$SPIRV_CROSS" "$work/out.spv" --version 310 --es --output "$work/out.glsl"
 
-# 4. compare against ground truth
+# 5. compare against ground truth
 echo "=== diff (ours vs golden $BASE) ==="
 diff -u "$gold" "$work/out.glsl" && echo "MATCH" || echo "DIFF (review above)"

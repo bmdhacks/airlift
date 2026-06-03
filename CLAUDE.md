@@ -81,10 +81,16 @@ simple if/else, reducible). Prototype this early — see `docs/examples/selectio
   libraries for `find_package(LLVM)`. **Confirmed: stock LLVM 20 reads this corpus's AIR**
   (`metalfe-32023.101`) without patches. (Watch for bitcode-version drift on *other* games.)
 - **glslang 15.3.0** — `/usr/bin/glslang`, `glslangValidator`. Present.
-- **SPIRV-Cross** — prebuilt in Darling's vendor dir (above). Not a system package.
-- ⚠️ **SPIR-V Tools CLIs NOT installed** — `spirv-as`/`spirv-dis`/`spirv-val` are absent
-  (only `spirv-tools-libs` is installed). To validate SPIR-V you must either install
-  `spirv-tools`, link `libSPIRV-Tools`, or build the CLIs. Plan for the library.
+- **SPIRV-Headers / SPIRV-Tools / SPIRV-Cross — VENDORED.** All three live as git
+  submodules under `vendor/`, pinned to `vulkan-sdk-1.4.350.0`, and are built by our own
+  CMake (`add_subdirectory`). airlift links `SPIRV-Tools-static` + `SPIRV-Tools-opt` +
+  `SPIRV-Headers::SPIRV-Headers` (includes propagate via the targets — no manual `-I`).
+  The build also produces the CLIs that are otherwise absent on this box:
+  `build/vendor/SPIRV-Tools/tools/spirv-{val,as,dis,opt,…}` and
+  `build/vendor/SPIRV-Cross/spirv-cross`. The golden harness uses these by default.
+  - We deliberately do **not** use the system `spirv-tools-libs`: it ships no headers and
+    an unpinned version. Vendoring gives reproducible, header-complete SPIR-V emission +
+    validation, and keeps downstream GLSL-ES comparable to darling (same SDK snapshot).
 
 ---
 
@@ -94,8 +100,12 @@ simple if/else, reducible). Prototype this early — see `docs/examples/selectio
 airlift/
 ├── CLAUDE.md                 # this file
 ├── README.md                 # short human-facing intro
-├── CMakeLists.txt            # find_package(LLVM); links libLLVM + (later) SPIRV-Tools
+├── CMakeLists.txt            # find_package(LLVM); add_subdirectory the vendor/ SPIRV stack
 ├── cmake/                    # toolchain / find-module helpers
+├── vendor/                   # git submodules, pinned to vulkan-sdk-1.4.350.0
+│   ├── SPIRV-Headers/        # spirv.hpp + GLSL.std.450.h enums (emission)
+│   ├── SPIRV-Tools/          # validator + optimizer (+ spirv-val/as/dis/opt CLIs)
+│   └── SPIRV-Cross/          # SPIR-V → GLSL-ES (+ spirv-cross CLI), unmodified
 ├── docs/
 │   ├── air-mapping.md        # THE SPEC: the 3 mapping tables (intrinsic/metadata/opcode → SPIR-V)
 │   ├── pipeline.md           # end-to-end pipeline + how airlift slots into gothic
@@ -110,7 +120,7 @@ airlift/
 ├── tools/
 │   └── extract_metallib.py   # standalone Python extractor (proven against the corpus)
 └── tests/
-    └── run_golden.sh         # metallib → our .spv → spirv-cross → diff vs gothic's golden GLSL
+    └── run_golden.sh         # metallib → our .spv → spirv-val → spirv-cross → diff vs gothic's golden GLSL
 ```
 
 ---
@@ -118,8 +128,9 @@ airlift/
 ## Build & run
 
 ```bash
-cmake -S . -B build -G Ninja        # finds system LLVM 20
-cmake --build build
+git submodule update --init --recursive   # fetch the vendor/ SPIRV stack (first time only)
+cmake -S . -B build -G Ninja              # finds system LLVM 20; pulls in vendor/ via add_subdirectory
+cmake --build build                       # builds airlift + SPIRV-Tools/Cross libs & CLIs
 ./build/airlift inspect docs/examples/copy.frag.ll   # works on .air or .ll today
 ```
 
@@ -145,7 +156,8 @@ build (the SPIR-V + the resulting GLSL ES in `shaders_gles/`). It therefore give
 - For each shader: `metallib → airlift → .spv → spirv-cross --version 310 --es → GLSL-ES`,
   then **diff against `~/darling/ports/gothic/shaders_gles/<name>.glsl`**.
 - Compare airlift's SPIR-V *structure* against the Vulkan build's `.spv` for the same shader.
-- `spirv-val` every module airlift emits (once SPIR-V Tools is available).
+- `spirv-val` every module airlift emits (vendored CLI built at
+  `build/vendor/SPIRV-Tools/tools/spirv-val`; `run_golden.sh` runs it automatically).
 
 Mina doesn't *need* the Metal path — but it's the perfect vehicle to **build and prove**
 airlift, because we can check our work against a known-correct answer at every step.
