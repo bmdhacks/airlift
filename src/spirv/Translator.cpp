@@ -28,12 +28,17 @@
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+
+#include <map>
+#include <utility>
 
 using namespace llvm;
 
@@ -73,10 +78,28 @@ public:
   bool run(Function &fn);
 
 private:
-  void prealloc(Function &fn);
+  // A synthetic block inserted to resolve a shared-merge conflict: it carries
+  // the moved OpPhi pairs from one nested construct, then branches to the real
+  // merge. See analyze().
+  struct SynthPhi {
+    uint32_t resultId = 0;
+    uint32_t type = 0;
+    std::vector<std::pair<const Value *, uint32_t>> incoming; // (value, predLabel)
+  };
+  struct SynthBlock {
+    uint32_t label = 0;
+    uint32_t branchTo = 0; // real merge label
+    std::vector<SynthPhi> phis;
+  };
+
+  bool analyze(Function &fn);
+  void resolveSharedMerge(BasicBlock &header, BasicBlock &merge,
+                          const DominatorTree &dt);
   bool emitBlock(BasicBlock &bb, bool isEntry);
+  void emitSynth(const SynthBlock &s);
   void emitPhis(BasicBlock &bb);
   bool emitTerminator(BasicBlock &bb);
+  uint32_t succLabel(const BasicBlock *from, const BasicBlock *to);
 
   uint32_t resolveValue(const Value *v);
   uint32_t zeroConst(Type *ty);
@@ -98,8 +121,21 @@ private:
   // Blocks that contain air.discard_fragment: lowered to OpKill (a terminator),
   // so they have no outgoing edge and are dropped from any merge's OpPhi.
   DenseSet<const BasicBlock *> killed_;
-  // Conditional-branch block -> its SPIR-V merge block (immediate post-dom).
-  DenseMap<const BasicBlock *, BasicBlock *> mergeBlock_;
+  // Conditional-branch block -> its SPIR-V merge LABEL (real or synthetic).
+  DenseMap<const BasicBlock *, uint32_t> mergeLabel_;
+  // Shared-merge resolution: an edge (from,to) that must be rerouted to a
+  // synthetic block's label instead of `to`'s real label.
+  std::map<std::pair<const BasicBlock *, const BasicBlock *>, uint32_t> redirect_;
+  // For a real merge block: incoming pred blocks whose OpPhi pairs were moved to
+  // a synthetic block (skip them in the merge's own OpPhi).
+  DenseMap<const BasicBlock *, DenseSet<const BasicBlock *>> phiDropPred_;
+  // Extra OpPhi pairs to append to a phi (the synthetic block's result + label).
+  DenseMap<const PHINode *, std::vector<std::pair<uint32_t, uint32_t>>> phiExtra_;
+  // Synthetic blocks, and which real block to emit them before.
+  std::vector<SynthBlock> synthBlocks_;
+  DenseMap<const BasicBlock *, std::vector<unsigned>> synthBefore_;
+  // Merge blocks already claimed by a construct (first claimant = outermost).
+  DenseMap<const BasicBlock *, const BasicBlock *> mergeOwner_;
   // Aggregate (struct return) field values, built up by insertvalue.
   DenseMap<const Value *, std::vector<uint32_t>> structFields_;
   bool blockKilled_ = false;
@@ -164,42 +200,131 @@ uint64_t BodyWalker::constIndex(const Value *v) {
   return 0;
 }
 
-void BodyWalker::prealloc(Function &fn) {
+bool BodyWalker::analyze(Function &fn) {
+  // Two-pass id pre-allocation + discard scan.
   for (BasicBlock &bb : fn) {
     labelId_[&bb] = b_.allocId();
     for (Instruction &I : bb)
       if (!I.getType()->isVoidTy())
         valueMap_[&I] = b_.allocId();
-    if (isDiscardCall(*bb.getTerminator()) ||
-        llvm::any_of(bb, [](const Instruction &I) { return isDiscardCall(I); }))
+    if (llvm::any_of(bb, [](const Instruction &I) { return isDiscardCall(I); }))
       killed_.insert(&bb);
   }
 
-  // Selection merges: the immediate post-dominator of a conditional branch.
   PostDominatorTree pdt;
   pdt.recalculate(fn);
-  for (BasicBlock &bb : fn) {
-    auto *br = dyn_cast<BranchInst>(bb.getTerminator());
+  DominatorTree dt(fn);
+
+  // Selection merges = the immediate post-dominator of each conditional branch.
+  // Walk headers in reverse-post-order so the OUTERMOST claims a shared merge
+  // first; any nested header that wants the same merge gets a synthetic one.
+  ReversePostOrderTraversal<Function *> rpo(&fn);
+  for (BasicBlock *bb : rpo) {
+    auto *br = dyn_cast<BranchInst>(bb->getTerminator());
     if (!br || !br->isConditional())
       continue;
-    if (auto *node = pdt.getNode(&bb))
-      if (auto *idom = node->getIDom())
-        if (idom->getBlock())
-          mergeBlock_[&bb] = idom->getBlock();
+    auto *node = pdt.getNode(bb);
+    BasicBlock *merge =
+        node && node->getIDom() ? node->getIDom()->getBlock() : nullptr;
+    if (!merge) {
+      diag_.error("no post-dominator merge for conditional branch");
+      return false;
+    }
+    if (mergeOwner_.insert({merge, bb}).second) {
+      mergeLabel_[bb] = labelId_[merge]; // first (outermost) claimant
+    } else {
+      resolveSharedMerge(*bb, *merge, dt); // nested -> synthetic merge block
+      if (failed_)
+        return false;
+    }
   }
+  return true;
+}
+
+// SPIR-V forbids one block being the merge of two constructs. When a nested
+// header `header` post-dominates to an already-claimed `merge`, splice in a
+// synthetic merge block S: reroute the inner region's edges into `merge` to S,
+// move the corresponding OpPhi pairs onto S, and have S branch to `merge`.
+void BodyWalker::resolveSharedMerge(BasicBlock &header, BasicBlock &merge,
+                                    const DominatorTree &dt) {
+  SynthBlock s;
+  s.label = b_.allocId();
+  s.branchTo = labelId_[&merge];
+
+  bool anyLive = false;
+  for (BasicBlock *p : predecessors(&merge)) {
+    if (!dt.dominates(&header, p)) // outside the inner region: stays on `merge`
+      continue;
+    redirect_[{p, &merge}] = s.label;
+    phiDropPred_[&merge].insert(p);
+    if (!killed_.count(p))
+      anyLive = true;
+  }
+  if (!anyLive) {
+    diag_.error("degenerate shared-merge (all inner edges discard)");
+    failed_ = true;
+    return;
+  }
+
+  // Split each of merge's phis: inner-pred pairs move to a phi on S; S then
+  // contributes one (result, S) pair back to merge's phi.
+  for (PHINode &phi : merge.phis()) {
+    SynthPhi sp;
+    sp.type = tm_.mapValueType(phi.getType());
+    for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+      BasicBlock *ib = phi.getIncomingBlock(i);
+      if (!dt.dominates(&header, ib) || killed_.count(ib))
+        continue;
+      sp.incoming.push_back({phi.getIncomingValue(i), labelId_[ib]});
+    }
+    if (sp.incoming.empty())
+      continue;
+    sp.resultId = b_.allocId();
+    phiExtra_[&phi].push_back({sp.resultId, s.label});
+    s.phis.push_back(std::move(sp));
+  }
+
+  mergeLabel_[&header] = s.label;
+  synthBefore_[&merge].push_back(synthBlocks_.size());
+  synthBlocks_.push_back(std::move(s));
 }
 
 bool BodyWalker::run(Function &fn) {
-  prealloc(fn);
+  if (!analyze(fn))
+    return false;
 
   ReversePostOrderTraversal<Function *> rpo(&fn);
   bool first = true;
   for (BasicBlock *bb : rpo) {
+    // Synthetic merge blocks are emitted just before their real merge block
+    // (after the inner region, which precedes the merge in RPO).
+    auto sit = synthBefore_.find(bb);
+    if (sit != synthBefore_.end())
+      for (unsigned idx : sit->second)
+        emitSynth(synthBlocks_[idx]);
     if (!emitBlock(*bb, first) || failed_)
       return false;
     first = false;
   }
   return !failed_;
+}
+
+void BodyWalker::emitSynth(const SynthBlock &s) {
+  b_.emitLabel(s.label);
+  for (const SynthPhi &sp : s.phis) {
+    std::vector<uint32_t> pairs;
+    for (const auto &inc : sp.incoming) {
+      pairs.push_back(resolveValue(inc.first));
+      pairs.push_back(inc.second);
+    }
+    b_.emitWithId(sp.resultId, spv::OpPhi, sp.type, pairs);
+  }
+  b_.bodyInstNoResult(spv::OpBranch, {s.branchTo});
+}
+
+uint32_t BodyWalker::succLabel(const BasicBlock *from, const BasicBlock *to) {
+  auto it = redirect_.find({from, to});
+  return it != redirect_.end() ? it->second : labelId_[to];
 }
 
 bool BodyWalker::emitBlock(BasicBlock &bb, bool isEntry) {
@@ -231,6 +356,9 @@ bool BodyWalker::emitBlock(BasicBlock &bb, bool isEntry) {
 }
 
 void BodyWalker::emitPhis(BasicBlock &bb) {
+  auto dropIt = phiDropPred_.find(&bb);
+  const DenseSet<const BasicBlock *> *drop =
+      dropIt != phiDropPred_.end() ? &dropIt->second : nullptr;
   for (PHINode &phi : bb.phis()) {
     uint32_t ty = tm_.mapValueType(phi.getType());
     std::vector<uint32_t> pairs;
@@ -238,9 +366,17 @@ void BodyWalker::emitPhis(BasicBlock &bb) {
       BasicBlock *ib = phi.getIncomingBlock(i);
       if (killed_.count(ib))
         continue; // killed pred terminates in OpKill; no edge to this block
+      if (drop && drop->count(ib))
+        continue; // moved to a synthetic merge (shared-merge resolution)
       pairs.push_back(resolveValue(phi.getIncomingValue(i)));
       pairs.push_back(labelId_[ib]);
     }
+    auto exIt = phiExtra_.find(&phi);
+    if (exIt != phiExtra_.end())
+      for (const auto &pr : exIt->second) {
+        pairs.push_back(pr.first);  // synthetic block's phi result
+        pairs.push_back(pr.second); // synthetic block's label
+      }
     b_.emitWithId(valueMap_[&phi], spv::OpPhi, ty, pairs);
   }
 }
@@ -258,21 +394,21 @@ bool BodyWalker::emitTerminator(BasicBlock &bb) {
   }
 
   if (br->isUnconditional()) {
-    b_.bodyInstNoResult(spv::OpBranch, {labelId_[br->getSuccessor(0)]});
+    b_.bodyInstNoResult(spv::OpBranch, {succLabel(&bb, br->getSuccessor(0))});
     return !failed_;
   }
 
   uint32_t cond = resolveValue(br->getCondition());
-  auto mit = mergeBlock_.find(&bb);
-  if (mit == mergeBlock_.end()) {
-    diag_.error("no merge block for conditional branch");
+  auto mit = mergeLabel_.find(&bb);
+  if (mit == mergeLabel_.end()) {
+    diag_.error("no merge label for conditional branch");
     return false;
   }
   b_.bodyInstNoResult(spv::OpSelectionMerge,
-                      {labelId_[mit->second], spv::SelectionControlMaskNone});
+                      {mit->second, spv::SelectionControlMaskNone});
   b_.bodyInstNoResult(spv::OpBranchConditional,
-                      {cond, labelId_[br->getSuccessor(0)],
-                       labelId_[br->getSuccessor(1)]});
+                      {cond, succLabel(&bb, br->getSuccessor(0)),
+                       succLabel(&bb, br->getSuccessor(1))});
   return !failed_;
 }
 
