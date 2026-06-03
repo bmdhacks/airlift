@@ -170,10 +170,12 @@ Acceptance per milestone, in increasing strength:
 are **Mac-only** — absent from the Vulkan build, so they have **no `.spv`/GLSL oracle**. They get
 criterion (1) + manual structural review only. M7 scores them separately.
 
-- **M1 — C++ metallib reader.** Port `tools/extract_metallib.py` → `MetallibReader.cpp` (MTLB walk:
-  magic, dir@0x18, payloads@0x48, NAME/MDSZ/ENDT TLV); add in-memory-buffer `AirModule::parse`; wire
-  `extract` command. *Exit:* `airlift inspect copy.frag.metallib` matches the Python-extracted dump;
-  byte-identical extraction vs Python across all 117 metallibs.
+- **M1 — C++ metallib reader. ✅ DONE (commits `6ae86eb` foundation, `c524883` M1).** Ported
+  `tools/extract_metallib.py` → `MetallibReader.cpp` (MTLB walk: magic, dir@0x18, payloads@0x48,
+  NAME/MDSZ/ENDT TLV); added in-memory `AirModule::parseBuffer`; wired `extract` + `inspect`
+  on `.metallib`. Foundation done alongside: `airlift_core` static lib, `include/airlift/` public
+  headers, LLVM `analysis` component. *Exit met:* `tests/check_extract.sh` → 117/117 byte-identical
+  to Python; `inspect` on `.metallib` matches the extracted `.air` dump.
 - **M2 — Straight-line fragment end-to-end (`copy.frag`, 1 block, 0 phi).** The minimal spine:
   interface decoder subset + TypeMapper (scalar/vec/one UBO/image/sampler) + InterfaceLowering +
   `SpirvBuilder` + straight-line opcodes + `air.sample_texture_2d` + `air.fast_pow`. **Resolve the
