@@ -66,6 +66,33 @@ IntrinsicAction lookupIntrinsic(llvm::StringRef name) {
   if (name.starts_with("air.sample_texture_2d") ||
       name.starts_with("air.sample_texture_cube"))
     return {IntrinsicAction::ImageSample, 0, spv::OpNop, 0};
+  // MS variants must be tested before the plain ones (prefix overlap).
+  if (name.starts_with("air.read_texture_2d_ms")) {
+    IntrinsicAction a;
+    a.kind = IntrinsicAction::ImageFetch;
+    a.multisample = true;
+    return a;
+  }
+  if (name.starts_with("air.read_texture_2d")) {
+    IntrinsicAction a;
+    a.kind = IntrinsicAction::ImageFetch;
+    return a;
+  }
+  if (name.starts_with("air.get_num_samples_texture_2d_ms")) {
+    IntrinsicAction a;
+    a.kind = IntrinsicAction::NumSamples;
+    return a;
+  }
+  if (name.starts_with("air.get_width_texture_2d_ms")) {
+    IntrinsicAction a = query(0);
+    a.multisample = true;
+    return a;
+  }
+  if (name.starts_with("air.get_height_texture_2d_ms")) {
+    IntrinsicAction a = query(1);
+    a.multisample = true;
+    return a;
+  }
   if (name.starts_with("air.get_width_texture_2d"))
     return query(0);
   if (name.starts_with("air.get_height_texture_2d"))

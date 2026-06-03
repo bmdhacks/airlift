@@ -21,12 +21,15 @@ struct IntrinsicAction {
     CoreOp,      // a core op taking the call args verbatim (coreOp = spv::Op):
                  // OpDot, OpFwidth, OpDPdx/y, OpFMod, OpConvert*
     ImageSample, // combined-image-sampler -> OpImageSampleImplicitLod
-    ImageQuery,  // OpImageQuerySizeLod -> component (0=width, 1=height)
+    ImageQuery,  // OpImageQuerySize{,Lod} -> component (0=width, 1=height)
+    ImageFetch,  // air.read_texture_2d{,_ms} -> OpImageFetch
+    NumSamples,  // air.get_num_samples_texture_2d_ms -> OpImageQuerySamples
     Discard,     // air.discard_fragment -> OpKill (terminates the block)
   } kind = None;
   uint32_t extOp = 0;          // ExtInst: GLSLstd450 enum value
   spv::Op coreOp = spv::OpNop; // CoreOp: the core opcode
   uint32_t component = 0;      // ImageQuery: extracted component index
+  bool multisample = false;    // ImageQuery/ImageFetch: MS texture (no Lod)
 };
 
 // Returns {None} if `calleeName` is not a recognized air.* intrinsic.

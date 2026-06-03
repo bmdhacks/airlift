@@ -531,6 +531,42 @@ bool BodyWalker::translate(Instruction &I) {
     b_.emitWithId(valueMap_[&I], op, ty, {a, c});
     return !failed_;
   }
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::Mul: {
+    spv::Op op = I.getOpcode() == Instruction::Add   ? spv::OpIAdd
+                 : I.getOpcode() == Instruction::Sub ? spv::OpISub
+                                                     : spv::OpIMul;
+    uint32_t ty = tm_.mapValueType(I.getType());
+    uint32_t a = resolveValue(I.getOperand(0));
+    uint32_t c = resolveValue(I.getOperand(1));
+    b_.emitWithId(valueMap_[&I], op, ty, {a, c});
+    return !failed_;
+  }
+  case Instruction::ICmp: {
+    auto &ic = cast<ICmpInst>(I);
+    uint32_t ty = tm_.mapValueType(I.getType()); // i1 -> OpTypeBool
+    uint32_t a = resolveValue(ic.getOperand(0));
+    uint32_t c = resolveValue(ic.getOperand(1));
+    spv::Op op;
+    switch (ic.getPredicate()) {
+    case CmpInst::ICMP_EQ:  op = spv::OpIEqual; break;
+    case CmpInst::ICMP_NE:  op = spv::OpINotEqual; break;
+    case CmpInst::ICMP_SGT: op = spv::OpSGreaterThan; break;
+    case CmpInst::ICMP_SGE: op = spv::OpSGreaterThanEqual; break;
+    case CmpInst::ICMP_SLT: op = spv::OpSLessThan; break;
+    case CmpInst::ICMP_SLE: op = spv::OpSLessThanEqual; break;
+    case CmpInst::ICMP_UGT: op = spv::OpUGreaterThan; break;
+    case CmpInst::ICMP_UGE: op = spv::OpUGreaterThanEqual; break;
+    case CmpInst::ICMP_ULT: op = spv::OpULessThan; break;
+    case CmpInst::ICMP_ULE: op = spv::OpULessThanEqual; break;
+    default:
+      diag_.error("unsupported icmp predicate");
+      return false;
+    }
+    b_.emitWithId(valueMap_[&I], op, ty, {a, c});
+    return !failed_;
+  }
   case Instruction::Select: {
     auto &sel = cast<SelectInst>(I);
     uint32_t cond = resolveValue(sel.getCondition());
@@ -679,8 +715,9 @@ bool BodyWalker::handleCall(CallInst &call) {
     return !failed_;
   }
   case IntrinsicAction::ImageQuery: {
-    // air.get_{width,height}_texture_2d(texture, lod) -> OpImageQuerySizeLod
-    // (an ivec2 for a 2D image) then extract the requested component.
+    // air.get_{width,height}_texture_2d(texture, lod) -> OpImageQuerySizeLod;
+    // the _ms variant takes no lod and uses OpImageQuerySize (MS images reject
+    // QuerySizeLod). Extract the requested component (0=width, 1=height).
     const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
     if (!tex || tex->kind != LoweredArg::Texture) {
       diag_.error("image query: arg 0 is not a texture");
@@ -688,11 +725,45 @@ bool BodyWalker::handleCall(CallInst &call) {
     }
     b_.addCapability(spv::CapabilityImageQuery);
     uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
-    uint32_t lod = resolveValue(call.getArgOperand(1));
     uint32_t ivec2 = b_.typeVector(b_.typeInt(32, 0), 2);
-    uint32_t size = b_.bodyInst(spv::OpImageQuerySizeLod, ivec2, {imgVal, lod});
+    uint32_t size;
+    if (act.multisample)
+      size = b_.bodyInst(spv::OpImageQuerySize, ivec2, {imgVal});
+    else {
+      uint32_t lod = resolveValue(call.getArgOperand(1));
+      size = b_.bodyInst(spv::OpImageQuerySizeLod, ivec2, {imgVal, lod});
+    }
     b_.emitWithId(valueMap_[&call], spv::OpCompositeExtract, resultTy,
                   {size, act.component});
+    return !failed_;
+  }
+  case IntrinsicAction::ImageFetch: {
+    // air.read_texture_2d(tex, ivec2 coord, lod, _) -> OpImageFetch + Lod;
+    // the _ms variant is read_texture_2d_ms(tex, coord, sample) -> + Sample.
+    const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
+    if (!tex || tex->kind != LoweredArg::Texture) {
+      diag_.error("read_texture: arg 0 is not a texture");
+      return false;
+    }
+    uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+    uint32_t coord = resolveValue(call.getArgOperand(1));
+    uint32_t extra = resolveValue(call.getArgOperand(2)); // lod or sample index
+    uint32_t mask = act.multisample ? spv::ImageOperandsSampleMask
+                                    : spv::ImageOperandsLodMask;
+    b_.emitWithId(valueMap_[&call], spv::OpImageFetch, resultTy,
+                  {imgVal, coord, mask, extra});
+    return !failed_;
+  }
+  case IntrinsicAction::NumSamples: {
+    // air.get_num_samples_texture_2d_ms(tex) -> OpImageQuerySamples.
+    const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
+    if (!tex || tex->kind != LoweredArg::Texture) {
+      diag_.error("get_num_samples: arg 0 is not a texture");
+      return false;
+    }
+    b_.addCapability(spv::CapabilityImageQuery);
+    uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+    b_.emitWithId(valueMap_[&call], spv::OpImageQuerySamples, resultTy, {imgVal});
     return !failed_;
   }
   default:
