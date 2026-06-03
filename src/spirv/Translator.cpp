@@ -220,8 +220,14 @@ bool BodyWalker::analyze(Function &fn) {
   // first; any nested header that wants the same merge gets a synthetic one.
   ReversePostOrderTraversal<Function *> rpo(&fn);
   for (BasicBlock *bb : rpo) {
-    auto *br = dyn_cast<BranchInst>(bb->getTerminator());
-    if (!br || !br->isConditional())
+    // A selection construct = a block with >1 successor (conditional branch or
+    // switch). Its merge is its immediate post-dominator. (Loops, when added,
+    // are claimed separately via OpLoopMerge.)
+    Instruction *term = bb->getTerminator();
+    bool isSelection =
+        (isa<BranchInst>(term) && cast<BranchInst>(term)->isConditional()) ||
+        isa<SwitchInst>(term);
+    if (!isSelection)
       continue;
     auto *node = pdt.getNode(bb);
     BasicBlock *merge =
@@ -385,6 +391,27 @@ bool BodyWalker::emitTerminator(BasicBlock &bb) {
   Instruction *term = bb.getTerminator();
   if (auto *ret = dyn_cast<ReturnInst>(term))
     return handleReturn(*ret);
+
+  if (auto *sw = dyn_cast<SwitchInst>(term)) {
+    uint32_t sel = resolveValue(sw->getCondition());
+    auto mit = mergeLabel_.find(&bb);
+    if (mit == mergeLabel_.end()) {
+      diag_.error("no merge label for switch");
+      return false;
+    }
+    b_.bodyInstNoResult(spv::OpSelectionMerge,
+                        {mit->second, spv::SelectionControlMaskNone});
+    std::vector<uint32_t> ops;
+    ops.push_back(sel);
+    ops.push_back(succLabel(&bb, sw->getDefaultDest()));
+    for (const auto &c : sw->cases()) {
+      // i32 selector -> one literal word (SPIR-V literal width = operand type).
+      ops.push_back(static_cast<uint32_t>(c.getCaseValue()->getZExtValue()));
+      ops.push_back(succLabel(&bb, c.getCaseSuccessor()));
+    }
+    b_.bodyInstNoResult(spv::OpSwitch, ops);
+    return !failed_;
+  }
 
   auto *br = dyn_cast<BranchInst>(term);
   if (!br) {

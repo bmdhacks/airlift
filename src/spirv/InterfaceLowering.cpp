@@ -100,6 +100,26 @@ bool lowerInterface(const InterfaceModel &model, SpirvBuilder &b, TypeMapper &tm
       out.args.push_back({LoweredArg::Sampler, a.argIndex, a.arg, var, sampTy});
       break;
     }
+    case Role::VertexId: {
+      // gl_VertexID: a BuiltIn Input (no Location). The arg is the i32 selector
+      // of the fullscreen-triangle switch. SPIRV-Cross lowers BuiltIn
+      // VertexIndex -> gl_VertexIndex -> gl_VertexID for GLSL ES.
+      if (!a.arg) {
+        diag.error("vertex_id arg has no matching LLVM argument");
+        return false;
+      }
+      uint32_t valTy = tm.mapValueType(a.arg->getType());
+      if (!valTy)
+        return false;
+      uint32_t ptrTy = b.typePointer(spv::StorageClassInput, valTy);
+      uint32_t var = b.globalVariable(ptrTy, spv::StorageClassInput);
+      b.decorate(var, spv::DecorationBuiltIn, {spv::BuiltInVertexIndex});
+      if (!a.argName.empty())
+        b.addName(var, a.argName);
+      out.args.push_back({LoweredArg::Input, a.argIndex, a.arg, var, valTy});
+      out.interfaceIds.push_back(var);
+      break;
+    }
     case Role::Position:
       // Fragment FragCoord: unused in the M2 corpus shader -> omit entirely
       // (a declared-but-unused builtin Input is dead weight / interface noise).
