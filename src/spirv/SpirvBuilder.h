@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -107,6 +108,7 @@ private:
   std::vector<uint32_t> functions_;
 
   std::map<std::string, uint32_t> cache_;
+  std::set<uint32_t> emittedCaps_; // dedup OpCapability (SPIR-V forbids dupes)
 };
 
 } // namespace airlift

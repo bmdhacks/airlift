@@ -208,11 +208,27 @@ criterion (1) + manual structural review only. M7 scores them separately.
   matched to the oracle**: emit `DescriptorSet 0`, `Binding = air.location_index[0]` (the second int
   is a Metal arg-tier count, not a Vulkan set); gothic remaps at runtime, so the absolute numbers are
   not a gate.
-- **M4 — Intrinsic/conversion breadth (no new control flow).** Widen Table 1 (`dot`, `mix`,
-  `fast_clamp/fmax/floor/fabs/sin/rsqrt/fmod`, `sign`, `dfdx/dfdy/fwidth`, `read_texture_2d`, image
-  queries, all `convert.*`, cube sample) + `ImageQuery` capability. *Representative:* single-block
-  shaders chosen via the `inspect` intrinsic histogram. *Exit:* each validates + matches; ≥90% of
-  Table 1 by occurrence covered.
+- **M4 — Intrinsic/conversion breadth (no new control flow). ✅ DONE.** Widened Table 1 across the
+  **35 truly single-block** shaders (0 `phi`, 0 `br`) — re-enumerated from the corpus during M4
+  planning. Added two `IntrinsicAction` kinds: `CoreOp` (a core op taking the call args verbatim)
+  and `ImageQuery`. **Reachable + golden-verified:** `dot`→`OpDot`, `fwidth`→`OpFwidth`,
+  `mix`→ext `FMix`, `fast_clamp`→ext `FClamp`, `fast_floor`→ext `Floor`,
+  `convert.f.f32.u.i32`→`OpConvertUToF`, `get_width/height_texture_2d`→`OpImageQuerySizeLod`+
+  `OpCompositeExtract` (+ idempotent `ImageQuery` cap), `sample_texture_cube`→`OpImageSampleImplicitLod`
+  on a **Cube** `OpTypeImage`. **Free siblings on the same proven paths** (implemented +
+  `spirv-val`-clean now; end-to-end golden coverage deferred to M5–M7 since they live only in
+  CFG shaders): `fast_fmax`→`FMax`, `fast_sin`→`Sin`, `fast_rsqrt`→`InverseSqrt`, `fast_fabs`→`FAbs`,
+  `sign`→`FSign`; `fast_fmod`→`OpFMod`, `dfdx/dfdy`→`OpDPdx/OpDPdy`; all `convert.*` directions
+  (`OpConvertUToF/SToF/FToU/FToS`, parsed from the `convert.<to>.<toty>.<from>.<fromty>` name).
+  Confirmed during planning that the M2/M3 `BodyWalker` already covers **every** LLVM body opcode in
+  all 35 (no body-walker or new-opcode work needed). `addCapability` made idempotent.
+  *Exit met:* all **35 single-block shaders validate**; primary golden targets match their
+  `shaders_gles` golden (reviewed/normalized) — `copy_PIXEL_UPSCALER.frag` (query+convert+fwidth+
+  floor+clamp), `copy_CONVERT_HDR.frag` (`dot`+`mix`; `lerp`==`mix`, dot vectors exact,
+  `gamma.y*0.0125`==`/80`), `skybox.frag` (→`samplerCube`), `ui_SDF.frag`, `gradient.frag`;
+  `copy.{frag,vert}` regression unchanged. **Deliberately out of M4** (new untested machinery, no
+  single-block shader — owned by M6): `read_texture_2d`/`_ms` (`OpImageFetch`) and MS image queries
+  / `get_num_samples` (`OpImageQuerySamples` + multisample image type). `discard` is M5.
 - **M5 — Discard + simple diamonds (`cutteranim_PALETTE.frag`, 5 blocks, 1 phi).** Selection
   structurizer, `OpSelectionMerge`/`OpBranchConditional`/`OpPhi`, fcmp variants, the **Kill-vs-Demote
   discard decision** (by live-out phi analysis), two-pass id pre-allocation. *Exit:* validates;

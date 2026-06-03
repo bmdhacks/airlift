@@ -23,6 +23,13 @@ emit `OpExtInst`). Texture ops map to core image instructions. `fast_*` are just
 fast-math variants of standard math (fast-math is enabled module-wide via
 `air.compile.fast_math_enable`).
 
+**Status (after M4):** the SPIR-V column below is implemented for every row **except**
+`discard_fragment` (M5), `read_texture_2d`/`_ms` (`OpImageFetch`), and the MS image queries /
+`get_num_samples_*_ms` (`OpImageQuerySamples` + multisample image type) — all owned by **M6**.
+Rows reachable in single-block shaders are golden-verified; the math/derivative/`convert.*` rows
+that occur only in CFG shaders are implemented over the same proven lowering paths and
+`spirv-val`-clean, with end-to-end golden coverage landing as their shaders lift (M5–M7).
+
 | AIR intrinsic | uses | SPIR-V (proposed) | notes |
 |---|---:|---|---|
 | `air.sample_texture_2d.v4f32` | 258 | `OpImageSampleImplicitLod` | combined via `OpSampledImage(image, sampler)`; args carry coord, offset, bias, lod |

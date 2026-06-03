@@ -313,6 +313,33 @@ bool BodyWalker::handleCall(CallInst &call) {
     valueMap_[&call] = b_.bodyInst(spv::OpExtInst, resultTy, ops);
     return !failed_;
   }
+  case IntrinsicAction::CoreOp: {
+    // A core op that takes the call args verbatim (OpDot, OpFwidth, OpDPdx/y,
+    // OpFMod, OpConvert*). Result type from the call's LLVM type.
+    std::vector<uint32_t> ops;
+    for (Value *a : call.args())
+      ops.push_back(resolveValue(a));
+    valueMap_[&call] = b_.bodyInst(act.coreOp, resultTy, ops);
+    return !failed_;
+  }
+  case IntrinsicAction::ImageQuery: {
+    // air.get_{width,height}_texture_2d(texture, lod) -> OpImageQuerySizeLod
+    // (an ivec2 for a 2D image) then extract the requested component.
+    const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
+    if (!tex || tex->kind != LoweredArg::Texture) {
+      diag_.error("image query: arg 0 is not a texture");
+      return false;
+    }
+    b_.addCapability(spv::CapabilityImageQuery);
+    uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
+    uint32_t lod = resolveValue(call.getArgOperand(1));
+    uint32_t ivec2 = b_.typeVector(b_.typeInt(32, 0), 2);
+    uint32_t size =
+        b_.bodyInst(spv::OpImageQuerySizeLod, ivec2, {imgVal, lod});
+    valueMap_[&call] =
+        b_.bodyInst(spv::OpCompositeExtract, resultTy, {size, act.component});
+    return !failed_;
+  }
   default:
     diag_.error(("unsupported intrinsic: " + callee->getName()).str());
     return false;

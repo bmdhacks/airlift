@@ -49,6 +49,10 @@ uint32_t SpirvBuilder::cached(const std::string &key,
 // --- preamble ---------------------------------------------------------------
 
 void SpirvBuilder::addCapability(spv::Capability cap) {
+  // Idempotent: a capability may be requested from several call sites (e.g.
+  // ImageQuery per image-query intrinsic); SPIR-V forbids duplicate OpCapability.
+  if (!emittedCaps_.insert(static_cast<uint32_t>(cap)).second)
+    return;
   emitInst(capabilities_, spv::OpCapability, {static_cast<uint32_t>(cap)});
 }
 

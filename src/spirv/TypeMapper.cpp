@@ -54,16 +54,21 @@ uint32_t TypeMapper::mapTypeName(StringRef name) {
 }
 
 uint32_t TypeMapper::mapImageType(StringRef argTypeName) {
-  // M2: only "texture2d<float, ...>". Sampled component is the type before the
-  // first comma/'>'; the access qualifier (sample/read) is handled by the
-  // sampled flag here (sampled=1 for combined-image-sampler).
-  if (!argTypeName.starts_with("texture2d")) {
+  // "texture2d<float, ...>" / "texturecube<float, ...>". The sampled component
+  // is the type before the first comma/'>' (always float in this corpus); the
+  // access qualifier (sample/read) is handled by the sampled flag here
+  // (sampled=1 for combined-image-sampler). Sampled Cube is core `Shader`.
+  spv::Dim dim;
+  if (argTypeName.starts_with("texture2d"))
+    dim = spv::Dim2D;
+  else if (argTypeName.starts_with("texturecube"))
+    dim = spv::DimCube;
+  else {
     diag_.error("unsupported texture type '" + argTypeName.str() + "'");
     return 0;
   }
-  // sampled type: parse inside <...>; default float.
   uint32_t sampledType = b_.typeFloat(32);
-  return b_.typeImage(sampledType, spv::Dim2D, /*depth=*/0, /*arrayed=*/0,
+  return b_.typeImage(sampledType, dim, /*depth=*/0, /*arrayed=*/0,
                       /*ms=*/0, /*sampled=*/1, spv::ImageFormatUnknown);
 }
 
