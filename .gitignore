@@ -11,6 +11,9 @@
 *.air
 /tmp/
 
+# extracted ground-truth SPIR-V oracle (game data; extracted from Mina's shaders.pak.yc)
+/tests/oracle/
+
 # editor
 *~
 .#*
