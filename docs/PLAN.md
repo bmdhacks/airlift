@@ -176,12 +176,20 @@ criterion (1) + manual structural review only. M7 scores them separately.
   on `.metallib`. Foundation done alongside: `airlift_core` static lib, `include/airlift/` public
   headers, LLVM `analysis` component. *Exit met:* `tests/check_extract.sh` → 117/117 byte-identical
   to Python; `inspect` on `.metallib` matches the extracted `.air` dump.
-- **M2 — Straight-line fragment end-to-end (`copy.frag`, 1 block, 0 phi).** The minimal spine:
-  interface decoder subset + TypeMapper (scalar/vec/one UBO/image/sampler) + InterfaceLowering +
-  `SpirvBuilder` + straight-line opcodes + `air.sample_texture_2d` + `air.fast_pow`. **Resolve the
-  texture-sample trailing-operand semantics here** (start with plain `OpImageSampleImplicitLod`, no
-  optional image operands when offset/lod are zero). *Exit:* validates; GLSL matches `copy.frag.glsl`
-  (uv y-flip, per-channel pow by `gamma.x`, alpha=1); UBO+texture+sampler bindings present.
+- **M2 — Straight-line fragment end-to-end (`copy.frag`, 1 block, 0 phi). ✅ DONE.** The minimal
+  spine: `SpirvBuilder` (id alloc + section buffers + type/const dedup + serialize), `TypeMapper`
+  (scalar/vec/one UBO/image/sampler), `AirInterface` decoder, `InterfaceLowering` (args→globals),
+  `IntrinsicTable` (`sample_texture_2d`→`OpImageSampleImplicitLod`, `fast_pow`→ext `Pow`), and the
+  straight-line body walk in `Translator.cpp` backing the new `lift()` (`include/airlift/Lift.h`);
+  plus `Diagnostics.h`, `Validate.h` + `--validate`. Texture-sample trailing operands resolved to
+  plain `OpImageSampleImplicitLod` (no optional image operands). *Exit met:* `spirv-val` passes;
+  `spirv-cross --version 310 --es` body matches `copy.frag.glsl` (uv y-flip, per-channel pow by
+  `gamma.x`, alpha=1, combined `sampler2D`, std140 UBO); UBO+texture+sampler + varying + render
+  target all present. **Note:** the render-target metadata entry is *role-leading* (no arg-index
+  int) unlike inputs — `AirInterface::decodeEntry` locates the role by scanning, not by position.
+  Still-open (per the plan's open items, hard gate is val+body not these integers): varying
+  `Location` numbering (we emit the TEXCOORD/user index → 0; oracle has 1) and set/binding field
+  order — both to be reconciled against the oracle `.spv` reflection in M3/M7.
 - **M3 — Straight-line vertex (`copy.vert`, matrices).** Vertex stage (vertex_input Locations,
   `BuiltIn Position`, varying outputs), matrix UBO members, GEP-path remap for columns, fadd/fmul
   vector chains, shuffle splats, multi-field return. *Exit:* validates; matches `copy.vert.glsl`;

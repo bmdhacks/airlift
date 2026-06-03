@@ -12,8 +12,9 @@
 #include <vector>
 
 #include "airlift/AirModule.h"
+#include "airlift/Lift.h"
 #include "airlift/Metallib.h"
-#include "spirv/Translator.h"
+#include "airlift/Validate.h"
 
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Metadata.h"
@@ -125,20 +126,61 @@ static int cmdExtract(const std::string &path, std::string outDir) {
   return 0;
 }
 
-static int cmdLift(const std::string &in, const std::string &out) {
+static int cmdLift(const std::string &in, const std::string &out,
+                   bool doValidate) {
+  if (out.empty()) {
+    errs() << "lift: missing -o <out.spv>\n";
+    return 2;
+  }
   std::string err;
   auto am = airlift::AirModule::parse(in, err);
   if (!am) {
     errs() << "parse error: " << err << "\n";
     return 1;
   }
-  std::vector<uint32_t> spirv;
-  if (!airlift::translateToSpirv(*am->module(), spirv, err)) {
-    errs() << "lift: " << err << "\n";
+
+  airlift::SpirvModule mod;
+  airlift::Diagnostics diag;
+  airlift::LiftOptions opts;
+  if (!airlift::lift(*am->module(), opts, mod, diag)) {
+    errs() << diag.str();
     return 1;
   }
-  (void)out; // TODO: write `spirv` words to `out`
+  // Surface any non-fatal warnings.
+  if (!diag.messages().empty())
+    errs() << diag.str();
+
+  if (doValidate) {
+    auto vr = airlift::validate(mod.words);
+    if (!vr.ok) {
+      errs() << "spirv-val (in-process) failed:\n" << vr.messages << "\n";
+      return 1;
+    }
+  }
+
+  // SPIR-V words are written as raw little-endian (native on this host); the
+  // 0x07230203 magic lands as the canonical on-disk byte order spirv-val expects.
+  std::ofstream os(out, std::ios::binary);
+  if (!os) {
+    errs() << "cannot write '" << out << "'\n";
+    return 1;
+  }
+  os.write(reinterpret_cast<const char *>(mod.words.data()),
+           static_cast<std::streamsize>(mod.words.size() * sizeof(uint32_t)));
+  os.close();
+  if (!os) {
+    errs() << "write failed for '" << out << "'\n";
+    return 1;
+  }
   return 0;
+}
+
+// Does argv[start..argc) contain a bare `flag`?
+static bool hasFlag(int argc, char **argv, int start, const char *flag) {
+  for (int i = start; i < argc; ++i)
+    if (std::string(argv[i]) == flag)
+      return true;
+  return false;
 }
 
 static int usage() {
@@ -146,7 +188,8 @@ static int usage() {
             "usage:\n"
             "  airlift inspect <file.air|.ll|.metallib>   dump AIR module + air.* interface\n"
             "  airlift extract <file.metallib> [-o dir]   unwrap container into <name>.air blobs\n"
-            "  airlift lift    <file.air> -o <out.spv>     translate to SPIR-V (NOT YET IMPLEMENTED)\n";
+            "  airlift lift    <file.air|.ll> -o <out.spv> [--validate]\n"
+            "                                             translate one shader to SPIR-V\n";
   return 2;
 }
 
@@ -167,6 +210,7 @@ int main(int argc, char **argv) {
   if (cmd == "extract")
     return cmdExtract(argv[2], optDashO(argc, argv, 3));
   if (cmd == "lift")
-    return cmdLift(argv[2], optDashO(argc, argv, 3));
+    return cmdLift(argv[2], optDashO(argc, argv, 3),
+                   hasFlag(argc, argv, 3, "--validate"));
   return usage();
 }
