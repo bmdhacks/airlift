@@ -1,0 +1,114 @@
+; ModuleID = 'out_vertexMain.air'
+source_filename = "vertexMain"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx10.13.0"
+
+%struct.Cbuffer_0 = type { %"struct.metal::matrix", %"struct.metal::matrix", <4 x float> }
+%"struct.metal::matrix" = type { [4 x <4 x float>] }
+
+; Function Attrs: nounwind memory(read)
+define <{ <4 x float>, <2 x float> }> @vertexMain(<3 x float> %0, <2 x float> %1, ptr addrspace(2) nocapture readonly dereferenceable(144) %2) local_unnamed_addr #0 {
+  %4 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 1, i32 0, i64 0
+  %5 = load <4 x float>, ptr addrspace(2) %4, align 16, !tbaa !18
+  %6 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 0, i32 0, i64 0
+  %7 = load <4 x float>, ptr addrspace(2) %6, align 16, !tbaa !18
+  %8 = shufflevector <4 x float> %5, <4 x float> undef, <4 x i32> zeroinitializer
+  %9 = fmul fast <4 x float> %7, %8
+  %10 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 0, i32 0, i64 1
+  %11 = load <4 x float>, ptr addrspace(2) %10, align 16, !tbaa !18
+  %12 = shufflevector <4 x float> %5, <4 x float> undef, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %13 = fmul fast <4 x float> %11, %12
+  %14 = fadd fast <4 x float> %13, %9
+  %15 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 0, i32 0, i64 2
+  %16 = load <4 x float>, ptr addrspace(2) %15, align 16, !tbaa !18
+  %17 = shufflevector <4 x float> %5, <4 x float> undef, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %18 = fmul fast <4 x float> %16, %17
+  %19 = fadd fast <4 x float> %14, %18
+  %20 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 0, i32 0, i64 3
+  %21 = load <4 x float>, ptr addrspace(2) %20, align 16, !tbaa !18
+  %22 = shufflevector <4 x float> %5, <4 x float> undef, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
+  %23 = fmul fast <4 x float> %21, %22
+  %24 = fadd fast <4 x float> %19, %23
+  %25 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 1, i32 0, i64 1
+  %26 = load <4 x float>, ptr addrspace(2) %25, align 16, !tbaa !18
+  %27 = shufflevector <4 x float> %26, <4 x float> undef, <4 x i32> zeroinitializer
+  %28 = fmul fast <4 x float> %27, %7
+  %29 = shufflevector <4 x float> %26, <4 x float> undef, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %30 = fmul fast <4 x float> %29, %11
+  %31 = fadd fast <4 x float> %28, %30
+  %32 = shufflevector <4 x float> %26, <4 x float> undef, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %33 = fmul fast <4 x float> %32, %16
+  %34 = fadd fast <4 x float> %31, %33
+  %35 = shufflevector <4 x float> %26, <4 x float> undef, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
+  %36 = fmul fast <4 x float> %35, %21
+  %37 = fadd fast <4 x float> %34, %36
+  %38 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 1, i32 0, i64 2
+  %39 = load <4 x float>, ptr addrspace(2) %38, align 16, !tbaa !18
+  %40 = shufflevector <4 x float> %39, <4 x float> undef, <4 x i32> zeroinitializer
+  %41 = fmul fast <4 x float> %40, %7
+  %42 = shufflevector <4 x float> %39, <4 x float> undef, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %43 = fmul fast <4 x float> %42, %11
+  %44 = fadd fast <4 x float> %41, %43
+  %45 = shufflevector <4 x float> %39, <4 x float> undef, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %46 = fmul fast <4 x float> %45, %16
+  %47 = fadd fast <4 x float> %44, %46
+  %48 = shufflevector <4 x float> %39, <4 x float> undef, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
+  %49 = fmul fast <4 x float> %48, %21
+  %50 = fadd fast <4 x float> %47, %49
+  %51 = getelementptr inbounds %struct.Cbuffer_0, ptr addrspace(2) %2, i64 0, i32 1, i32 0, i64 3
+  %52 = load <4 x float>, ptr addrspace(2) %51, align 16, !tbaa !18
+  %53 = shufflevector <4 x float> %52, <4 x float> undef, <4 x i32> zeroinitializer
+  %54 = fmul fast <4 x float> %53, %7
+  %55 = shufflevector <4 x float> %52, <4 x float> undef, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %56 = fmul fast <4 x float> %55, %11
+  %57 = shufflevector <4 x float> %52, <4 x float> undef, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %58 = fmul fast <4 x float> %57, %16
+  %59 = shufflevector <4 x float> %52, <4 x float> undef, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
+  %60 = fmul fast <4 x float> %59, %21
+  %61 = shufflevector <3 x float> %0, <3 x float> undef, <4 x i32> zeroinitializer
+  %62 = fmul fast <4 x float> %24, %61
+  %63 = shufflevector <3 x float> %0, <3 x float> undef, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %64 = fmul fast <4 x float> %37, %63
+  %65 = shufflevector <3 x float> %0, <3 x float> undef, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %66 = fmul fast <4 x float> %50, %65
+  %67 = fadd fast <4 x float> %56, %62
+  %68 = fadd fast <4 x float> %67, %54
+  %69 = fadd fast <4 x float> %68, %58
+  %70 = fadd fast <4 x float> %69, %60
+  %71 = fadd fast <4 x float> %70, %64
+  %72 = fadd fast <4 x float> %71, %66
+  %73 = insertvalue <{ <4 x float>, <2 x float> }> undef, <4 x float> %72, 0
+  %74 = insertvalue <{ <4 x float>, <2 x float> }> %73, <2 x float> %1, 1
+  ret <{ <4 x float>, <2 x float> }> %74
+}
+
+attributes #0 = { nounwind memory(read) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+
+!llvm.module.flags = !{!0, !1, !2}
+!llvm.ident = !{!3}
+!air.version = !{!4}
+!air.language_version = !{!5}
+!air.compile_options = !{!6, !7, !8}
+!air.vertex = !{!9}
+
+!0 = !{i32 1, !"Dwarf Version", i32 4}
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+!2 = !{i32 1, !"wchar_size", i32 4}
+!3 = !{!"Apple metal version 32023.101 (metalfe-32023.101)"}
+!4 = !{i32 2, i32 0, i32 0}
+!5 = !{!"Metal", i32 2, i32 0, i32 0}
+!6 = !{!"air.compile.denorms_disable"}
+!7 = !{!"air.compile.fast_math_enable"}
+!8 = !{!"air.compile.framebuffer_fetch_disable"}
+!9 = !{ptr @vertexMain, !10, !13}
+!10 = !{!11, !12}
+!11 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!12 = !{!"air.vertex_output", !"user(TEXCOORD0)", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!13 = !{!14, !15, !16}
+!14 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"generated(__air_placeholder__)", !"air.arg_type_name", !"float3", !"air.arg_name", !"pos"}
+!15 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"generated(__air_placeholder__)", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!16 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 144, !"air.location_index", i32 0, i32 1, !"air.read", !"air.struct_type_info", !17, !"air.arg_type_size", i32 144, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Cbuffer_0", !"air.arg_name", !"g_cbuffer_0"}
+!17 = !{i32 0, i32 64, i32 0, !"float4x4", !"g_proj", i32 64, i32 64, i32 0, !"float4x4", !"g_view", i32 128, i32 16, i32 0, !"float4", !"g_eyePos"}
+!18 = !{!19, !19, i64 0}
+!19 = !{!"omnipotent char", !20, i64 0}
+!20 = !{!"Simple C++ TBAA"}

@@ -1,0 +1,24 @@
+# build output
+/build/
+/cmake-build-*/
+*.o
+*.a
+*.so
+
+# scratch / local exploration (never commit)
+/scratch/
+*.spv
+*.air
+/tmp/
+
+# editor
+*~
+.#*
+\#*\#
+.vscode/
+.idea/
+compile_commands.json
+
+# python
+__pycache__/
+*.pyc
