@@ -69,6 +69,9 @@ public:
   // --- constants (deduped) --------------------------------------------------
   uint32_t constFloat(uint32_t floatType, float value);
   uint32_t constInt(uint32_t intType, uint32_t value);
+  // OpConstantTrue/False — bool constants are NOT OpConstant (which requires a
+  // scalar numeric type).
+  uint32_t constBool(bool value);
   uint32_t constComposite(uint32_t type, llvm::ArrayRef<uint32_t> constituents);
 
   // --- globals --------------------------------------------------------------
@@ -78,10 +81,17 @@ public:
   // --- function body --------------------------------------------------------
   void emitFunctionHeader(uint32_t fnId, uint32_t retType, uint32_t fnType);
   uint32_t emitLabel();
+  // OpLabel with a pre-allocated id (two-pass structurizer: labels are assigned
+  // up front so forward branches / loop merges can reference them).
+  void emitLabel(uint32_t id);
   void emitFunctionEnd();
   // Body instruction with a result <type,id>; appends [type,id,operands...].
   uint32_t bodyInst(spv::Op op, uint32_t resultType,
                     llvm::ArrayRef<uint32_t> operands);
+  // Same, but with a pre-allocated result id (two-pass: a value's id may be
+  // referenced by an earlier-emitted OpPhi before the value itself is emitted).
+  void emitWithId(uint32_t resultId, spv::Op op, uint32_t resultType,
+                  llvm::ArrayRef<uint32_t> operands);
   // Body instruction with no result (OpStore, OpReturn, ...).
   void bodyInstNoResult(spv::Op op, llvm::ArrayRef<uint32_t> operands);
 

@@ -238,6 +238,14 @@ uint32_t SpirvBuilder::constInt(uint32_t intType, uint32_t value) {
                 });
 }
 
+uint32_t SpirvBuilder::constBool(bool value) {
+  uint32_t boolTy = typeBool();
+  return cached(value ? "ctrue" : "cfalse", [&](uint32_t id) {
+    emitInst(typesConstsGlobals_,
+             value ? spv::OpConstantTrue : spv::OpConstantFalse, {boolTy, id});
+  });
+}
+
 uint32_t SpirvBuilder::constComposite(uint32_t type,
                                       llvm::ArrayRef<uint32_t> constituents) {
   std::string key = "cc:" + std::to_string(type);
@@ -275,6 +283,10 @@ uint32_t SpirvBuilder::emitLabel() {
   return id;
 }
 
+void SpirvBuilder::emitLabel(uint32_t id) {
+  emitInst(functions_, spv::OpLabel, {id});
+}
+
 void SpirvBuilder::emitFunctionEnd() {
   emitInst(functions_, spv::OpFunctionEnd, {});
 }
@@ -282,10 +294,16 @@ void SpirvBuilder::emitFunctionEnd() {
 uint32_t SpirvBuilder::bodyInst(spv::Op op, uint32_t resultType,
                                 llvm::ArrayRef<uint32_t> operands) {
   uint32_t id = allocId();
-  std::vector<uint32_t> ops = {resultType, id};
+  emitWithId(id, op, resultType, operands);
+  return id;
+}
+
+void SpirvBuilder::emitWithId(uint32_t resultId, spv::Op op,
+                              uint32_t resultType,
+                              llvm::ArrayRef<uint32_t> operands) {
+  std::vector<uint32_t> ops = {resultType, resultId};
   ops.insert(ops.end(), operands.begin(), operands.end());
   emitInst(functions_, op, ops);
-  return id;
 }
 
 void SpirvBuilder::bodyInstNoResult(spv::Op op,

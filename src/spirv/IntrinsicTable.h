@@ -22,6 +22,7 @@ struct IntrinsicAction {
                  // OpDot, OpFwidth, OpDPdx/y, OpFMod, OpConvert*
     ImageSample, // combined-image-sampler -> OpImageSampleImplicitLod
     ImageQuery,  // OpImageQuerySizeLod -> component (0=width, 1=height)
+    Discard,     // air.discard_fragment -> OpKill (terminates the block)
   } kind = None;
   uint32_t extOp = 0;          // ExtInst: GLSLstd450 enum value
   spv::Op coreOp = spv::OpNop; // CoreOp: the core opcode

@@ -1,10 +1,16 @@
 // Translator — orchestrates the AIR(llvm::Module) -> SPIR-V lift backing Lift.h.
 //
-// M2 scope: a single straight-line fragment entry (one block, no phi). It wires
-// the interface decoder + lowering + type mapper + intrinsic table together and
-// walks the entry block instruction-by-instruction, emitting via SpirvBuilder.
-// Control-flow structurization (M5/M6) and the OpcodeTranslator split (M4) are
-// deliberately not here yet — copy.frag needs neither.
+// Stage A (M5): a structurizing walker over the whole function CFG, not just one
+// block. It reconstructs SPIR-V *structured* control flow from LLVM's CFG for the
+// selection (if/else) case plus `discard`:
+//   * two-pass id pre-allocation (every block label + value-producing instruction
+//     gets an id up front), so forward branches / loop phis are never a
+//     back-reference problem;
+//   * PostDominatorTree-driven merge blocks for conditional branches
+//     (OpSelectionMerge + OpBranchConditional);
+//   * OpPhi at block tops, with killed predecessors (discard -> OpKill) dropped;
+//   * reverse-post-order emission.
+// Loops (OpLoopMerge) + the shared-merge normalization land in Stage B (M6).
 #include "airlift/Lift.h"
 
 #include "air/AirInterface.h"
@@ -18,10 +24,14 @@
 #include "spirv/unified1/GLSL.std.450.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 
@@ -45,16 +55,29 @@ bool isMatrixWrapper(const Type *t) {
   return vt && vt->getElementType()->isFloatTy();
 }
 
-// Walks one straight-line function body, emitting SPIR-V into `b`.
+bool isDiscardCall(const Instruction &I) {
+  const auto *ci = dyn_cast<CallInst>(&I);
+  if (!ci)
+    return false;
+  const Function *cf = ci->getCalledFunction();
+  return cf && cf->getName().starts_with("air.discard_fragment");
+}
+
+// Walks a whole function body, reconstructing structured control flow.
 class BodyWalker {
 public:
   BodyWalker(SpirvBuilder &b, TypeMapper &tm, const LoweredInterface &li,
              uint32_t glslSet, Diagnostics &diag)
       : b_(b), tm_(tm), li_(li), glslSet_(glslSet), diag_(diag) {}
 
-  bool run(Function &entry);
+  bool run(Function &fn);
 
 private:
+  void prealloc(Function &fn);
+  bool emitBlock(BasicBlock &bb, bool isEntry);
+  void emitPhis(BasicBlock &bb);
+  bool emitTerminator(BasicBlock &bb);
+
   uint32_t resolveValue(const Value *v);
   uint32_t zeroConst(Type *ty);
   bool translate(Instruction &I);
@@ -68,9 +91,18 @@ private:
   uint32_t glslSet_;
   Diagnostics &diag_;
 
+  // Pre-allocated ids: every value-producing instruction (valueMap_) and every
+  // block label (labelId_). valueMap_ also holds arg input loads (set at entry).
   DenseMap<const Value *, uint32_t> valueMap_;
+  DenseMap<const BasicBlock *, uint32_t> labelId_;
+  // Blocks that contain air.discard_fragment: lowered to OpKill (a terminator),
+  // so they have no outgoing edge and are dropped from any merge's OpPhi.
+  DenseSet<const BasicBlock *> killed_;
+  // Conditional-branch block -> its SPIR-V merge block (immediate post-dom).
+  DenseMap<const BasicBlock *, BasicBlock *> mergeBlock_;
   // Aggregate (struct return) field values, built up by insertvalue.
   DenseMap<const Value *, std::vector<uint32_t>> structFields_;
+  bool blockKilled_ = false;
   bool failed_ = false;
 };
 
@@ -95,9 +127,12 @@ uint32_t BodyWalker::resolveValue(const Value *v) {
     apf.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
     return b_.constFloat(b_.typeFloat(32), apf.convertToFloat());
   }
-  if (auto *ci = dyn_cast<ConstantInt>(v))
+  if (auto *ci = dyn_cast<ConstantInt>(v)) {
+    if (ci->getType()->isIntegerTy(1)) // bool: OpConstantTrue/False, not OpConstant
+      return b_.constBool(!ci->isZero());
     return b_.constInt(tm_.mapValueType(v->getType()),
                        static_cast<uint32_t>(ci->getZExtValue()));
+  }
 
   if (v->getType()->isVectorTy()) {
     if (auto *c = dyn_cast<Constant>(v)) {
@@ -129,20 +164,116 @@ uint64_t BodyWalker::constIndex(const Value *v) {
   return 0;
 }
 
-bool BodyWalker::run(Function &entry) {
-  // Preload input varyings once at entry (the args->globals transform).
-  for (const LoweredArg &la : li_.args) {
-    if (la.kind != LoweredArg::Input)
-      continue;
-    uint32_t loaded = b_.bodyInst(spv::OpLoad, la.pointeeType, {la.varId});
-    valueMap_[la.arg] = loaded;
+void BodyWalker::prealloc(Function &fn) {
+  for (BasicBlock &bb : fn) {
+    labelId_[&bb] = b_.allocId();
+    for (Instruction &I : bb)
+      if (!I.getType()->isVoidTy())
+        valueMap_[&I] = b_.allocId();
+    if (isDiscardCall(*bb.getTerminator()) ||
+        llvm::any_of(bb, [](const Instruction &I) { return isDiscardCall(I); }))
+      killed_.insert(&bb);
   }
 
-  for (Instruction &I : entry.getEntryBlock()) {
+  // Selection merges: the immediate post-dominator of a conditional branch.
+  PostDominatorTree pdt;
+  pdt.recalculate(fn);
+  for (BasicBlock &bb : fn) {
+    auto *br = dyn_cast<BranchInst>(bb.getTerminator());
+    if (!br || !br->isConditional())
+      continue;
+    if (auto *node = pdt.getNode(&bb))
+      if (auto *idom = node->getIDom())
+        if (idom->getBlock())
+          mergeBlock_[&bb] = idom->getBlock();
+  }
+}
+
+bool BodyWalker::run(Function &fn) {
+  prealloc(fn);
+
+  ReversePostOrderTraversal<Function *> rpo(&fn);
+  bool first = true;
+  for (BasicBlock *bb : rpo) {
+    if (!emitBlock(*bb, first) || failed_)
+      return false;
+    first = false;
+  }
+  return !failed_;
+}
+
+bool BodyWalker::emitBlock(BasicBlock &bb, bool isEntry) {
+  b_.emitLabel(labelId_[&bb]);
+
+  if (isEntry) {
+    // Preload input varyings once at entry (the args->globals transform).
+    for (const LoweredArg &la : li_.args) {
+      if (la.kind != LoweredArg::Input)
+        continue;
+      valueMap_[la.arg] = b_.bodyInst(spv::OpLoad, la.pointeeType, {la.varId});
+    }
+  }
+
+  emitPhis(bb);
+
+  blockKilled_ = false;
+  for (Instruction &I : bb) {
+    if (isa<PHINode>(I))
+      continue;
+    if (I.isTerminator())
+      break;
     if (!translate(I) || failed_)
       return false;
+    if (blockKilled_)
+      return true; // OpKill emitted; the rest of the block is unreachable
   }
-  return true;
+  return emitTerminator(bb);
+}
+
+void BodyWalker::emitPhis(BasicBlock &bb) {
+  for (PHINode &phi : bb.phis()) {
+    uint32_t ty = tm_.mapValueType(phi.getType());
+    std::vector<uint32_t> pairs;
+    for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+      BasicBlock *ib = phi.getIncomingBlock(i);
+      if (killed_.count(ib))
+        continue; // killed pred terminates in OpKill; no edge to this block
+      pairs.push_back(resolveValue(phi.getIncomingValue(i)));
+      pairs.push_back(labelId_[ib]);
+    }
+    b_.emitWithId(valueMap_[&phi], spv::OpPhi, ty, pairs);
+  }
+}
+
+bool BodyWalker::emitTerminator(BasicBlock &bb) {
+  Instruction *term = bb.getTerminator();
+  if (auto *ret = dyn_cast<ReturnInst>(term))
+    return handleReturn(*ret);
+
+  auto *br = dyn_cast<BranchInst>(term);
+  if (!br) {
+    diag_.error("unsupported terminator: " +
+                std::string(term->getOpcodeName()));
+    return false;
+  }
+
+  if (br->isUnconditional()) {
+    b_.bodyInstNoResult(spv::OpBranch, {labelId_[br->getSuccessor(0)]});
+    return !failed_;
+  }
+
+  uint32_t cond = resolveValue(br->getCondition());
+  auto mit = mergeBlock_.find(&bb);
+  if (mit == mergeBlock_.end()) {
+    diag_.error("no merge block for conditional branch");
+    return false;
+  }
+  b_.bodyInstNoResult(spv::OpSelectionMerge,
+                      {labelId_[mit->second], spv::SelectionControlMaskNone});
+  b_.bodyInstNoResult(spv::OpBranchConditional,
+                      {cond, labelId_[br->getSuccessor(0)],
+                       labelId_[br->getSuccessor(1)]});
+  return !failed_;
 }
 
 bool BodyWalker::translate(Instruction &I) {
@@ -151,7 +282,7 @@ bool BodyWalker::translate(Instruction &I) {
     uint32_t ty = tm_.mapValueType(I.getType());
     uint32_t comp = resolveValue(I.getOperand(0));
     uint32_t idx = static_cast<uint32_t>(constIndex(I.getOperand(1)));
-    valueMap_[&I] = b_.bodyInst(spv::OpCompositeExtract, ty, {comp, idx});
+    b_.emitWithId(valueMap_[&I], spv::OpCompositeExtract, ty, {comp, idx});
     return !failed_;
   }
   case Instruction::InsertElement: {
@@ -159,7 +290,7 @@ bool BodyWalker::translate(Instruction &I) {
     uint32_t vec = resolveValue(I.getOperand(0));
     uint32_t elt = resolveValue(I.getOperand(1));
     uint32_t idx = static_cast<uint32_t>(constIndex(I.getOperand(2)));
-    valueMap_[&I] = b_.bodyInst(spv::OpCompositeInsert, ty, {elt, vec, idx});
+    b_.emitWithId(valueMap_[&I], spv::OpCompositeInsert, ty, {elt, vec, idx});
     return !failed_;
   }
   case Instruction::ShuffleVector: {
@@ -173,7 +304,7 @@ bool BodyWalker::translate(Instruction &I) {
     std::vector<uint32_t> ops = {v1, v2};
     for (int m : sv.getShuffleMask())
       ops.push_back(m < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(m));
-    valueMap_[&I] = b_.bodyInst(spv::OpVectorShuffle, ty, ops);
+    b_.emitWithId(valueMap_[&I], spv::OpVectorShuffle, ty, ops);
     return !failed_;
   }
   case Instruction::InsertValue: {
@@ -184,7 +315,7 @@ bool BodyWalker::translate(Instruction &I) {
     if (fit != structFields_.end())
       fields = fit->second;
     if (iv.getNumIndices() != 1) {
-      diag_.error("nested insertvalue not supported (M2)");
+      diag_.error("nested insertvalue not supported");
       return false;
     }
     unsigned idx = iv.getIndices()[0];
@@ -206,7 +337,63 @@ bool BodyWalker::translate(Instruction &I) {
     uint32_t ty = tm_.mapValueType(I.getType());
     uint32_t a = resolveValue(I.getOperand(0));
     uint32_t c = resolveValue(I.getOperand(1));
-    valueMap_[&I] = b_.bodyInst(op, ty, {a, c});
+    b_.emitWithId(valueMap_[&I], op, ty, {a, c});
+    return !failed_;
+  }
+  case Instruction::FCmp: {
+    auto &fc = cast<FCmpInst>(I);
+    uint32_t ty = tm_.mapValueType(I.getType()); // i1 -> OpTypeBool
+    uint32_t a = resolveValue(fc.getOperand(0));
+    uint32_t c = resolveValue(fc.getOperand(1));
+    spv::Op op;
+    switch (fc.getPredicate()) {
+    case CmpInst::FCMP_OEQ: op = spv::OpFOrdEqual; break;
+    case CmpInst::FCMP_OGT: op = spv::OpFOrdGreaterThan; break;
+    case CmpInst::FCMP_OGE: op = spv::OpFOrdGreaterThanEqual; break;
+    case CmpInst::FCMP_OLT: op = spv::OpFOrdLessThan; break;
+    case CmpInst::FCMP_OLE: op = spv::OpFOrdLessThanEqual; break;
+    case CmpInst::FCMP_ONE: op = spv::OpFOrdNotEqual; break;
+    case CmpInst::FCMP_ORD: op = spv::OpOrdered; break;
+    case CmpInst::FCMP_UEQ: op = spv::OpFUnordEqual; break;
+    case CmpInst::FCMP_UGT: op = spv::OpFUnordGreaterThan; break;
+    case CmpInst::FCMP_UGE: op = spv::OpFUnordGreaterThanEqual; break;
+    case CmpInst::FCMP_ULT: op = spv::OpFUnordLessThan; break;
+    case CmpInst::FCMP_ULE: op = spv::OpFUnordLessThanEqual; break;
+    case CmpInst::FCMP_UNE: op = spv::OpFUnordNotEqual; break;
+    case CmpInst::FCMP_UNO: op = spv::OpUnordered; break;
+    default:
+      diag_.error("unsupported fcmp predicate");
+      return false;
+    }
+    b_.emitWithId(valueMap_[&I], op, ty, {a, c});
+    return !failed_;
+  }
+  case Instruction::Select: {
+    auto &sel = cast<SelectInst>(I);
+    uint32_t cond = resolveValue(sel.getCondition());
+    uint32_t tv = resolveValue(sel.getTrueValue());
+    uint32_t fv = resolveValue(sel.getFalseValue());
+    // SPIR-V <=1.3 forbids OpSelect on boolean operands (short-circuit `&&`/`||`
+    // lower to `select i1 c, i1 a, i1 b`). Rewrite as logical ops:
+    //   c ? a : b  ==  (c && a) || (!c && b).
+    if (I.getType()->isIntegerTy(1)) {
+      uint32_t boolTy = b_.typeBool();
+      uint32_t notC = b_.bodyInst(spv::OpLogicalNot, boolTy, {cond});
+      uint32_t ca = b_.bodyInst(spv::OpLogicalAnd, boolTy, {cond, tv});
+      uint32_t nb = b_.bodyInst(spv::OpLogicalAnd, boolTy, {notC, fv});
+      b_.emitWithId(valueMap_[&I], spv::OpLogicalOr, boolTy, {ca, nb});
+      return !failed_;
+    }
+    uint32_t ty = tm_.mapValueType(I.getType());
+    // SPIR-V <=1.3: a vector result requires a vector-of-bool condition; splat
+    // a scalar i1 condition across the result's lanes.
+    if (auto *vt = dyn_cast<FixedVectorType>(I.getType());
+        vt && sel.getCondition()->getType()->isIntegerTy(1)) {
+      uint32_t bvecTy = b_.typeVector(b_.typeBool(), vt->getNumElements());
+      std::vector<uint32_t> lanes(vt->getNumElements(), cond);
+      cond = b_.bodyInst(spv::OpCompositeConstruct, bvecTy, lanes);
+    }
+    b_.emitWithId(valueMap_[&I], spv::OpSelect, ty, {cond, tv, fv});
     return !failed_;
   }
   case Instruction::GetElementPtr: {
@@ -257,14 +444,14 @@ bool BodyWalker::translate(Instruction &I) {
     if (!pointee)
       return false;
     uint32_t ptrTy = b_.typePointer(spv::StorageClassUniform, pointee);
-    valueMap_[&I] = b_.bodyInst(spv::OpAccessChain, ptrTy, ops);
+    b_.emitWithId(valueMap_[&I], spv::OpAccessChain, ptrTy, ops);
     return !failed_;
   }
   case Instruction::Load: {
     auto &ld = cast<LoadInst>(I);
     uint32_t ptr = resolveValue(ld.getPointerOperand());
     uint32_t ty = tm_.mapValueType(ld.getType());
-    valueMap_[&I] = b_.bodyInst(spv::OpLoad, ty, {ptr});
+    b_.emitWithId(valueMap_[&I], spv::OpLoad, ty, {ptr});
     return !failed_;
   }
   case Instruction::Call:
@@ -285,9 +472,15 @@ bool BodyWalker::handleCall(CallInst &call) {
     return false;
   }
   IntrinsicAction act = lookupIntrinsic(callee->getName());
-  uint32_t resultTy = tm_.mapValueType(call.getType());
+  uint32_t resultTy =
+      call.getType()->isVoidTy() ? 0 : tm_.mapValueType(call.getType());
 
   switch (act.kind) {
+  case IntrinsicAction::Discard: {
+    b_.bodyInstNoResult(spv::OpKill, {});
+    blockKilled_ = true;
+    return !failed_;
+  }
   case IntrinsicAction::ImageSample: {
     const LoweredArg *tex = li_.find(dyn_cast<Argument>(call.getArgOperand(0)));
     const LoweredArg *smp = li_.find(dyn_cast<Argument>(call.getArgOperand(1)));
@@ -301,16 +494,16 @@ bool BodyWalker::handleCall(CallInst &call) {
     uint32_t siTy = b_.typeSampledImage(tex->pointeeType);
     uint32_t si = b_.bodyInst(spv::OpSampledImage, siTy, {imgVal, smpVal});
     uint32_t coord = resolveValue(call.getArgOperand(2));
-    // M2: plain implicit-lod sample, no optional image operands.
-    valueMap_[&call] =
-        b_.bodyInst(spv::OpImageSampleImplicitLod, resultTy, {si, coord});
+    // Plain implicit-lod sample, no optional image operands.
+    b_.emitWithId(valueMap_[&call], spv::OpImageSampleImplicitLod, resultTy,
+                  {si, coord});
     return !failed_;
   }
   case IntrinsicAction::ExtInst: {
     std::vector<uint32_t> ops = {glslSet_, act.extOp};
     for (Value *a : call.args())
       ops.push_back(resolveValue(a));
-    valueMap_[&call] = b_.bodyInst(spv::OpExtInst, resultTy, ops);
+    b_.emitWithId(valueMap_[&call], spv::OpExtInst, resultTy, ops);
     return !failed_;
   }
   case IntrinsicAction::CoreOp: {
@@ -319,7 +512,7 @@ bool BodyWalker::handleCall(CallInst &call) {
     std::vector<uint32_t> ops;
     for (Value *a : call.args())
       ops.push_back(resolveValue(a));
-    valueMap_[&call] = b_.bodyInst(act.coreOp, resultTy, ops);
+    b_.emitWithId(valueMap_[&call], act.coreOp, resultTy, ops);
     return !failed_;
   }
   case IntrinsicAction::ImageQuery: {
@@ -334,10 +527,9 @@ bool BodyWalker::handleCall(CallInst &call) {
     uint32_t imgVal = b_.bodyInst(spv::OpLoad, tex->pointeeType, {tex->varId});
     uint32_t lod = resolveValue(call.getArgOperand(1));
     uint32_t ivec2 = b_.typeVector(b_.typeInt(32, 0), 2);
-    uint32_t size =
-        b_.bodyInst(spv::OpImageQuerySizeLod, ivec2, {imgVal, lod});
-    valueMap_[&call] =
-        b_.bodyInst(spv::OpCompositeExtract, resultTy, {size, act.component});
+    uint32_t size = b_.bodyInst(spv::OpImageQuerySizeLod, ivec2, {imgVal, lod});
+    b_.emitWithId(valueMap_[&call], spv::OpCompositeExtract, resultTy,
+                  {size, act.component});
     return !failed_;
   }
   default:
@@ -399,8 +591,7 @@ bool lift(Module &air, const LiftOptions & /*opts*/, SpirvModule &out,
   b.addName(fnId, "main");
 
   b.emitFunctionHeader(fnId, voidTy, fnTy);
-  b.emitLabel();
-
+  // The structurizing walker owns all block labels (entry included).
   BodyWalker walker(b, tm, li, glslSet, diag);
   if (!walker.run(*model.entry))
     return false;

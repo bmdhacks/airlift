@@ -55,6 +55,13 @@ IntrinsicAction convert(llvm::StringRef name) {
 } // namespace
 
 IntrinsicAction lookupIntrinsic(llvm::StringRef name) {
+  // --- control flow ---------------------------------------------------------
+  if (name.starts_with("air.discard_fragment")) {
+    IntrinsicAction a;
+    a.kind = IntrinsicAction::Discard;
+    return a;
+  }
+
   // --- textures -------------------------------------------------------------
   if (name.starts_with("air.sample_texture_2d") ||
       name.starts_with("air.sample_texture_cube"))
